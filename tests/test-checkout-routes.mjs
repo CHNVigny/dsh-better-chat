@@ -65,9 +65,10 @@ function makeHost({ eventsFor, statusOf = () => 'idle', forkImpl, promptImpl, se
 				if (forkImpl) return forkImpl(args)
 				return { sessionId: 'child-1' }
 			},
-			prompt: async (args) => {
-				calls.push(['prompt', args])
-				if (promptImpl) return promptImpl(args)
+			prompt: async (args, signal) => {
+				if (!(signal instanceof AbortSignal)) throw new TypeError('sessionController.prompt 需要 AbortSignal')
+				calls.push(['prompt', args, signal])
+				if (promptImpl) return promptImpl(args, signal)
 				return {}
 			},
 		},

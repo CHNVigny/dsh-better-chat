@@ -201,12 +201,15 @@ export function createCheckoutRoutes(ctx, deps) {
 		let promptOk = false
 		try {
 			if (controller === undefined || typeof controller.prompt !== 'function') throw new Error('sessionController.prompt 不可用')
-			await controller.prompt({
-				requestId,
-				sessionId: childId,
-				mode: 'queue',
-				content: [{ type: 'text', text: question }],
-			})
+			await controller.prompt(
+				{
+					requestId,
+					sessionId: childId,
+					mode: 'queue',
+					content: [{ type: 'text', text: question }],
+				},
+				new AbortController().signal,
+			)
 			promptOk = true
 		} catch (error) {
 			logger?.warn?.(`dsh-chat-tree: 追问没发出去 ${childId}（${String(error?.code ?? error?.message ?? error)}）`)
@@ -245,12 +248,15 @@ export function createCheckoutRoutes(ctx, deps) {
 		let warning
 		try {
 			if (controller === undefined || typeof controller.prompt !== 'function') throw new Error('sessionController.prompt 不可用')
-			await controller.prompt({
-				requestId,
-				sessionId: branchId,
-				mode: 'queue',
-				content: [{ type: 'text', text: branch.question }],
-			})
+			await controller.prompt(
+				{
+					requestId,
+					sessionId: branchId,
+					mode: 'queue',
+					content: [{ type: 'text', text: branch.question }],
+				},
+				new AbortController().signal,
+			)
 			await checkout.updateBranch(branchId, { questionSent: true })
 		} catch (error) {
 			logger?.warn?.(`dsh-chat-tree: 重发追问失败 ${branchId}（${String(error?.code ?? error?.message ?? error)}）`)
