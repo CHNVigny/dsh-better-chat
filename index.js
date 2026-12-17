@@ -76,7 +76,7 @@ export const __test = {
  * @param ctx - 携带 webServer / sessionPersistence / agents / connection 的 context
  */
 export function apply(ctx) {
-	// 追问分支账本：`$DSH_HOME/dsh-chat-tree/branches.json`（设计稿 §3.1）。
+	// 追问分支账本：`$DSH_HOME/plugins/dsh-chat-tree/branches.json`（设计稿 §3.1）。
 	// 只装 host 半会用到的部分；读失败按空账本，写失败交给路由回 500。
 	// ⚠️ 只传普通对象。别把 cordis 的 ctx 整个当 options 传进去：ctx 是 Proxy，
 	//    读它没声明过的属性（比如 options.file）会当场抛 `without inject`，插件直接起不来。
@@ -94,7 +94,7 @@ export function apply(ctx) {
 				ctx.logger?.warn?.('dsh-chat-tree: agent/created 的参数里没认出 agent，分支不会被接管')
 				return
 			}
-			adoptBranch(ctx, agent)
+			adoptBranch(ctx, agent, checkout)
 			// 新会话也可能是并回的目标：`agent/created` 立刻把 pending 并回收尾
 			// （dsh 重启会 resume 每个会话，同样走这里有好处，见设计稿 §5.2）。
 			reconcileOutlines(ctx, checkout, ctx.logger).catch((error) => {
