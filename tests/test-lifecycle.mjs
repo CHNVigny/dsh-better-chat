@@ -171,17 +171,26 @@ console.log('用例 1：装上之后该有的都在')
 	const host = fakeHost(world)
 	hostApply(host.ctx)
 	const paths = [...host.state.routes.keys()].sort()
-	check(paths.length === 4, `注册了 ${paths.length} 个路由，应该是 4 个：${paths.join(' ')}`)
-	check(
-		paths.join(' ') === '/plugins/dsh-chat-tree/icon /plugins/dsh-chat-tree/labels /plugins/dsh-chat-tree/outlines /plugins/dsh-chat-tree/shape',
-		`路由不对：${paths.join(' ')}`,
-	)
-	check(host.state.listeners.length === 1 && host.state.listeners[0].event === 'agent/created', '没接管 agent/created')
+	const expected = [
+		'/plugins/dsh-chat-tree/branch/discard',
+		'/plugins/dsh-chat-tree/branch/merge',
+		'/plugins/dsh-chat-tree/branch/reopen',
+		'/plugins/dsh-chat-tree/checkout',
+		'/plugins/dsh-chat-tree/checkout/resend',
+		'/plugins/dsh-chat-tree/icon',
+		'/plugins/dsh-chat-tree/labels',
+		'/plugins/dsh-chat-tree/outlines',
+		'/plugins/dsh-chat-tree/shape',
+	].join(' ')
+	check(paths.length === 9, `注册了 ${paths.length} 个路由，应该是 9 个：${paths.join(' ')}`)
+	check(paths.join(' ') === expected, `路由不对：${paths.join(' ')}`)
+	const listenerEvents = host.state.listeners.map((one) => one.event).sort().join(' ')
+	check(listenerEvents === 'agent/created agent/pre-step', `监听不对：${listenerEvents}`)
 	check(world.namespaces.has('dsh-chat-tree'), '设置 namespace 没注册上')
-	console.log(`  3 个路由 + agent/created 监听 + 设置 namespace`)
+	console.log(`  9 个路由 + agent/created + agent/pre-step 监听 + 设置 namespace`)
 	host.dispose()
 	check(host.state.routes.size === 0, `停用后还剩 ${host.state.routes.size} 个路由 —— 界面没了但接口还在答`)
-	check(host.state.listeners.length === 0, '停用后还在监听 agent/created —— 会继续接管别人的分支')
+	check(host.state.listeners.length === 0, '停用后还在监听 —— 会继续接管别人的分支或注入并回内容')
 	check(world.namespaces.size === 0, '停用后设置 namespace 没释放 —— 再启用会抛 already registered')
 	console.log('  停用后：路由 0、监听 0、namespace 0')
 }
@@ -199,9 +208,9 @@ console.log('用例 2：停用 → 再启用（市场里点两下就会走这条
 		failure = error
 	}
 	check(failure === undefined, `再启用抛了：${failure && failure.message}`)
-	check(second.state.routes.size === 4, `再启用后只剩 ${second.state.routes.size} 个路由`)
+	check(second.state.routes.size === 9, `再启用后只剩 ${second.state.routes.size} 个路由`)
 	check(world.namespaces.has('dsh-chat-tree'), '再启用后设置 namespace 没回来')
-	console.log('  第二次装上照样是 3 个路由 + namespace')
+	console.log('  第二次装上照样是 9 个路由 + namespace')
 	second.dispose()
 }
 
@@ -232,7 +241,8 @@ console.log('用例 4：浏览器半也要收干净')
 	if (bundle !== undefined && typeof bundle.apply === 'function') {
 		const client = fakeClient(world)
 		bundle.apply(client.ctx)
-		check(client.state.slots.size === 2, `挂了 ${client.state.slots.size} 个 slot，应该是导轨 + 设置卡片两个`)
+		check(client.state.slots.size === 3, `挂了 ${client.state.slots.size} 个 slot，应该是导轨 + 设置卡片 + 尾追问三个`)
+		check([...client.state.slots.keys()].some((key) => key.startsWith('conversation.chat.turnTail')), '尾追问 slot 没挂上')
 		check([...client.state.slots.keys()].some((key) => key.startsWith('shell.overlay')), '导轨没挂上')
 		client.dispose()
 		check(client.state.slots.size === 0, `停用后还剩 ${client.state.slots.size} 个 slot —— 导轨会一直挂在页面上`)
@@ -246,7 +256,7 @@ console.log('用例 4：浏览器半也要收干净')
 			failure = error
 		}
 		check(failure === undefined, `浏览器半再启用抛了：${failure && failure.message}`)
-		check(again.state.slots.size === 2, '再启用后 slot 没回来')
+		check(again.state.slots.size === 3, '再启用后 slot 没回来')
 		again.dispose()
 		console.log('  导轨 + 设置卡片挂上、收掉、再挂上；__dshTree 跟着走')
 	}
@@ -284,7 +294,7 @@ console.log('用例 6：0.2 的宿主没有 settings.register —— 两半都�
 		failure = error
 	}
 	check(failure === undefined, `0.2 宿主上 apply 抛了：${failure && failure.message}`)
-	check(host.state.routes.size === 4, `0.2 宿主上只注册了 ${host.state.routes.size} 个路由`)
+	check(host.state.routes.size === 9, `0.2 宿主上只注册了 ${host.state.routes.size} 个路由`)
 	check(world.namespaces.size === 0, '0.2 宿主上不该再登记 namespace（它没有这个概念）')
 	check(host.state.logs.some((line) => /Config/.test(line)), '0.2 宿主上该有一行日志说明设置改走 Config')
 	host.dispose()
@@ -307,7 +317,8 @@ console.log('用例 6：0.2 的宿主没有 settings.register —— 两半都�
 		const client = fakeClient(world, 2)
 		bundle.apply(client.ctx)
 		const keys = [...client.state.slots.keys()]
-		check(keys.length === 2, `0.2 宿主上挂了 ${keys.length} 个 slot，应该是导轨 + 设置一节：${keys.join(' ')}`)
+		check(keys.length === 3, `0.2 宿主上挂了 ${keys.length} 个 slot，应该是导轨 + 设置一节 + 尾追问：${keys.join(' ')}`)
+		check(keys.some((key) => key.startsWith('conversation.chat.turnTail')), '0.2 宿主上尾追问 slot 没挂上')
 		check(keys.includes(`settings.section:${SETTINGS_NS}`), `设置那一节没挂上或 id 不是 ${SETTINGS_NS}：${keys.join(' ')}`)
 		check(!keys.some((key) => key.startsWith('settings.plugin.item')), '0.2 宿主上不该再挂 settings.plugin.item（那个插槽已经没了）')
 		const section = client.state.slots.get(`settings.section:${SETTINGS_NS}`)
@@ -336,7 +347,7 @@ console.log('用例 6：0.2 的宿主没有 settings.register —— 两半都�
 		check(JSON.stringify(old.state.opened) === '["sessions:s1"]', `0.1.5 宿主上开会话该走 sessions.open，实际 ${JSON.stringify(old.state.opened)}`)
 		check(oldApi.status.getSnapshot() === undefined, '0.1.5 宿主上没有状态表，api.status 该是 undefined')
 		old.dispose()
-		console.log(`  host 4 个路由、不登记 namespace；Config ${fields.length} 个字段全 volatile；浏览器半挂 settings.section:${SETTINGS_NS}；开会话两代各走各的`)
+		console.log(`  host 9 个路由、不登记 namespace；Config ${fields.length} 个字段全 volatile；浏览器半挂 settings.section:${SETTINGS_NS} 与 turnTail；开会话两代各走各的`)
 	}
 
 	// 列表快照的两代差异（tree.js 的 currentOf / withStatus）

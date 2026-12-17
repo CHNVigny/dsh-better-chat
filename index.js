@@ -20,6 +20,9 @@
  */
 
 import { adoptBranch, agentOf, cancelPendingGrafts, forkTurnOf, inheritedPendingIds, scheduleGraftRetry } from './src/host/adopt.js'
+import { createCheckout } from './src/host/checkout.js'
+import { REQUEST_ID_MAX_CHARS, QUESTION_MAX_CHARS, createCheckoutRoutes, outlinesMeta } from './src/host/checkout-routes.js'
+import { MERGE_MAX_NODES, reconcileOutlines, registerMergeInject } from './src/host/merge-inject.js'
 import { collect } from './src/host/collect.js'
 import { cacheKeyOf, effectiveForkTurn, shadowedSeqs } from './src/host/outline.js'
 import { patchLabels, readLabels } from './src/host/labels.js'
@@ -42,7 +45,7 @@ export const name = 'tree'
  * 写进**顶层** inject 而不是 `ctx.inject` 是有意的：没有它就没有鉴权，
  * 那这三条路由宁可不开 —— 少个树，总好过把全部会话的提问预览挂在局域网上。
  */
-export const inject = ['webServer', 'sessionPersistence', 'agents', 'connection']
+export const inject = ['webServer', 'sessionPersistence', 'sessionController', 'agents', 'connection']
 
 /**
  * 插件配置的 schema —— cordis 的约定出口名。
@@ -65,6 +68,7 @@ export const __test = {
 	putIcon, readIcon, isIconId, iconDir, ICON_KEEP, ICON_MAX,
 	statusProbe, rewindStateOf, markRewound, turnHidden, SIDECAR_QUIET_MS,
 	collect, shadowedSeqs, effectiveForkTurn, cacheKeyOf, readLabels, patchLabels,
+	createCheckout, createCheckoutRoutes, outlinesMeta, MERGE_MAX_NODES, reconcileOutlines, registerMergeInject,
 }
 
 /**
@@ -72,6 +76,13 @@ export const __test = {
  * @param ctx - 携带 webServer / sessionPersistence / agents / connection 的 context
  */
 export function apply(ctx) {
+	// 追问分支账本：`$DSH_HOME/dsh-chat-tree/branches.json`（设计稿 §3.1）。
+	// 只装 host 半会用到的部分；读失败按空账本，写失败交给路由回 500。
+	const checkout = createCheckout(ctx)
+	const routes = createCheckoutRoutes(ctx, { checkout, logger: ctx.logger })
+	// 并回注入的收尾器：宿主 `agent/pre-step` 里挂门控（设计稿 §5.2）。
+	registerMergeInject(ctx, { checkout, logger: ctx.logger })
+
 	ctx.effect(() => {
 		// 开机报到：看不到这行就说明监听没装上
 		ctx.logger?.info?.('dsh-chat-tree: 已接管分支创建（agent/created）')
@@ -82,6 +93,11 @@ export function apply(ctx) {
 				return
 			}
 			adoptBranch(ctx, agent)
+			// 新会话也可能是并回的目标：`agent/created` 立刻把 pending 并回收尾
+			// （dsh 重启会 resume 每个会话，同样走这里有好处，见设计稿 §5.2）。
+			reconcileOutlines(ctx, checkout, ctx.logger).catch((error) => {
+				ctx.logger?.warn?.(`dsh-chat-tree: 收尾并回失败（${String(error?.message ?? error)}）`)
+			})
 		})
 		// ⚠️ 停用时得把「等父会话空下来再补 graft」的定时器一并取消，
 		//    否则它们会活过插件本身，在插件已经卸掉之后去写别人的旁车。
@@ -124,8 +140,9 @@ export function apply(ctx) {
 			const cwd = query.get('cwd') || ''
 			const running = inflight.get(cwd)
 			if (running !== undefined) return running
-			const task = collect(ctx, cwd)
-				.then((body) => Object.assign(body, { shape: readShape(), labels: readLabels() }))
+			const task = reconcileOutlines(ctx, checkout, ctx.logger)
+				.then(() => collect(ctx, cwd, checkout))
+				.then((body) => Object.assign(body, outlinesMeta(checkout, body.sessions), { shape: readShape(), labels: readLabels() }))
 				.finally(() => {
 					if (inflight.get(cwd) === task) inflight.delete(cwd)
 				})
@@ -139,6 +156,12 @@ export function apply(ctx) {
 		GET: () => readLabels(),
 		POST: ({ body }) => patchLabels(body),
 	})
+
+	route(ctx, '/checkout', { POST: ({ body }) => routes.checkout(body) })
+	route(ctx, '/checkout/resend', { POST: ({ body }) => routes.resend(body) })
+	route(ctx, '/branch/merge', { POST: ({ body }) => routes.mergeBranch(body) })
+	route(ctx, '/branch/discard', { POST: ({ body }) => routes.discardBranch(body) })
+	route(ctx, '/branch/reopen', { POST: ({ body }) => routes.reopenBranch(body) })
 
 	route(ctx, '/shape', {
 		GET: () => readShape(),

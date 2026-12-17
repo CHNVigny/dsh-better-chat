@@ -33,6 +33,7 @@ import {
 	jumpTarget,
 	keyOf,
 	mergeTargets,
+	reachesVisibleAncestor,
 	shapeOps,
 	treeOf,
 	treeOfSession,
@@ -43,6 +44,10 @@ import {
 	rootKeyOf,
 } from './tree.js'
 import { buildGraph } from './graph.js'
+import { branchKindOf, isSubagentFork } from './fork-kind.js'
+import { branchesList, checkoutStore, mergesList } from './checkout-store.js'
+import { PendingRow, ownsLastTurn, pendingRowsFor, pendingText } from './pending-row.js'
+import { AskTail, askErrorText } from './tail-ask.js'
 import { OPEN_KEY, foldHeads, foldRows, nextOpen, readOpenTrees, writeOpenTrees } from './fold.js'
 import { FOLD_ATTR, FOLD_BUTTON, applyFold, clearFold, foldReport, sessionIdOf, unitOf } from './sidebar.js'
 import { FADE, anchorNode, elide, fisheye, layersAway, stepsAway } from './elide.js'
@@ -110,7 +115,7 @@ import {
 import { CARD_GAP, MIN_RUN, bandWidth, boxShift, cardAnchor, edgeOrder, hoverNext, nodeAt, railLayout, railRight, railRoom, reachFor, rowSlots, segments, shrinkToLane, trimRuns } from './geometry.js'
 import { PIN_SETTLE_MS, PIN_SLACK, RAIL_MARK, READ_ANIM, READ_FADE_MS, READ_HOLD_MS, READ_MELT_MS, STAR_ANIM, installBand, STAR_ANIM_MS, contentRightOf, isCovered, isRewindPending, listStamp, otherViewShown, nextReadBoundary, nudgePin, pickActiveTurn, pinActiveTurn, pinnedTurn, readAnimation, readPhase, rewindRetryDelay, runningCount, settleDelay, settlePin, starAnimation, tagOutlines, unpinActiveTurn, watchViewport } from './hooks.js'
 import { isColor, nextFavColors, nextFavIcons, nextFavorites, readFavColors, readFavIcons, readFavorites, readLabels, writeFavColor, writeFavIcon, writeFavorite, writeLabel } from './labels.js'
-import { CARD_MARK, Detail, FAV_COLORS, FAV_DROP, FAV_SHAPES, FavIconRow, GAP, HexField, LEAVE_MS, MergeList, NameField, PICK, clampGlyph, favSwatch, isComposingKey, isDirty, keepsCard, shouldRefocus } from './ui-detail.js'
+import { BranchMergePanel, CARD_MARK, Detail, FAV_COLORS, FAV_DROP, FAV_SHAPES, FavIconRow, GAP, HexField, LEAVE_MS, MergeList, NameField, PICK, checkoutErrorText, clampGlyph, favSwatch, isComposingKey, isDirty, keepsCard, shouldRefocus } from './ui-detail.js'
 import { SettingsCard } from './ui-settings.js'
 import { Rail } from './rail.js'
 import { BANDS, FIELDS, LAYERS, ROWS, SCALES, STEPS, VISIBLE, bandText, hexOf, isHex, isMode, layerText, scaleText, settingsStore, stepText, themeFrom, visibleRange } from './settings-model.js'
@@ -119,7 +124,7 @@ import { NO_ZOOM, TAPPABLE, hasHover, overRail, tapNext } from './pointer.js'
 
 export const __pure = {
 	// 选树、归组、节点上能做什么
-	visibleTree, conversationOf, treeOf, treeOfSession, indexOf, keyOf, ROOT_KEY, rootKeyOf, isRootKey, shapeOps,
+	visibleTree, conversationOf, treeOf, treeOfSession, indexOf, keyOf, ROOT_KEY, rootKeyOf, isRootKey, shapeOps, reachesVisibleAncestor,
 	// 两代宿主的会话列表差异：当前会话在哪、跑完未读在哪
 	currentOf, withStatus,
 	cutPointOf, cutSet, branchAction, forkBlockedWhy, forkCutSeq, isBranchHead, mergeTargets, blockedWhy, jumpTarget, isFocusedNode, workspaceOf,
@@ -127,6 +132,8 @@ export const __pure = {
 	deletePlan, deleteBlockedWhy, escapeFrom,
 	// 图
 	buildGraph, elide, fisheye, FADE, anchorNode,
+	// 追问分支：分叉种类、共享刷新 store、占位行 / 尾部入口
+	branchKindOf, isSubagentFork, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText,
 	// 左侧会话列表怎么折：算座位的纯函数，以及往宿主行上贴记号的那半（测试用假 DOM 喂它）
 	foldHeads, foldRows, nextOpen, readOpenTrees, writeOpenTrees, OPEN_KEY,
 	applyFold, clearFold, foldReport, sessionIdOf, unitOf, FOLD_ATTR, FOLD_BUTTON,
@@ -169,5 +176,5 @@ export const __pure = {
 	BAND, BANDS, bandText, bandWidth, installBand,
 	VISIBLE, isMode, visibleRange, stepsAway, layersAway,
 	// 组件：离线测试用 react-lite 挂起来测交互（tests/test-card.mjs 是例子）
-	Detail, NameField, FavIconRow, HexField, MergeList, SettingsCard, Rail,
+	Detail, BranchMergePanel, checkoutErrorText, NameField, FavIconRow, HexField, MergeList, SettingsCard, Rail,
 }

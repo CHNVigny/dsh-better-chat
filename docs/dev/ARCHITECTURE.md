@@ -53,6 +53,7 @@ npm test          # 先构建再跑十个测试脚本
 | `checkout.js` | 追问分支 / 并回的账本 `branches.json`（原子写、串行、revision CAS、GC） | `shape.json` 一字不动；写操作一律走它的 promise 链 |
 | `fork-kind.js` | 分叉种类：唯一一处认子代理 fork 的判据（`origin === 'subagent'` / `delegationDepth > 0`） | 别在别处再写一份判据 |
 | `merge-inject.js` | 并回内容注入（`agent/pre-step`，一次性消费）、文本组装/限额/提取、日志对账 | 只用延迟注入；`dsh-llm` 懒加载 + 缓存；不自行降级成普通用户消息 |
+| `checkout-routes.js` | 追问分支五条路由（`/checkout`、`/checkout/resend`、`/branch/{merge,discard,reopen}`）与 `/outlines` 的分支/并回增量字段 | 业务在这里，鉴权与 body 上限在 `http.js`；不动 `shape.json` |
 | `http.js` | 路由外壳 + 信任围栏 | 加路由走 `route()`，别自己 `webServer.register`（那样就绕过了鉴权）|
 
 ### 浏览器半（`src/client/`）
@@ -67,7 +68,8 @@ npm test          # 先构建再跑十个测试脚本
 | `theme.js` | 现在是亮色还是暗色（读宿主 `body[data-ds-dark-theme]`） |
 | `pointer.js` | 这块屏能不能悬停（`useHover`）、手指戳一下算什么（`tapNext`）、WebKit 必补的样式表 |
 | `labels.js` | 节点上的用户标注：改名 + 收藏 + 收藏图标 / 颜色（落盘在 host 的 labels.json，localStorage 只是缓存） |
-| `tree.js` | 选树、归组、节点 key、`shapeOps`、节点上能做什么 |
+| `tree.js` | 选树、归组、节点 key、`shapeOps`、节点上能做什么、子代理可见性 `reachesVisibleAncestor` |
+| `fork-kind.js` | 分叉种类 `branchKindOf` / 子代理判据 `isSubagentFork`（浏览器半） |
 | `fold.js` | 左侧会话列表怎么折：谁归哪棵树、座位怎么排（纯函数） |
 | `graph.js` | `buildGraph` —— 唯一一处定义"图长什么样" |
 | `elide.js` | 省略 + 鱼眼淡出 |
@@ -75,11 +77,14 @@ npm test          # 先构建再跑十个测试脚本
 | `geometry.js` | 导轨尺寸 `railLayout`、连线分段、命中测试 |
 | `icon-upload.js` | 传图前在浏览器里光栅化 |
 | `diagnose.js` | `window.__dshTree()` 自诊断 |
-| `hooks.js` | 量聊天区、跟踪当前轮次、订阅宿主快照、拉大纲 |
+| `checkout-store.js` | 追问分支的共享刷新信号（`bump` / 订阅 / 快照），树与尾部条目同一次重拉 |
+| `hooks.js` | 量聊天区、跟踪当前轮次、订阅宿主快照、拉大纲、`useCheckout` |
 | `sidebar.js` | 往宿主的会话行上贴折叠记号（全插件唯一碰 React fiber 的地方，认不出来就不折） |
 | `settings-model.js` | 设置项总表 + store |
-| `ui-detail.js` | 悬停详情卡（收起／展开两档）、改名框、收藏图标选择器、合并清单 |
+| `ui-detail.js` | 悬停详情卡（收起／展开两档）、改名框、收藏图标选择器、合并清单、并回面板、分支状态与只读徽标 |
 | `ui-settings.js` | 设置卡片 |
+| `pending-row.js` | 待注入占位行（`ownsLastTurn` / `pendingRowsFor` / `PendingRow`） |
+| `tail-ask.js` | 每轮尾部的追问入口（「追问」按钮、追问输入框、分支徽标、待注入行） |
 | `rail.js` | 树本体 |
 | `pure.js` | 离线测试出口 `__pure` |
 | `apply.js` | 宿主 API 转调层 + 挂 slot |

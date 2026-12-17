@@ -364,6 +364,139 @@ console.log('用例 9：删除 —— 只在展开档；第一下摊开确认行
 	void deletePlan
 }
 
+// ===== 用例 11：追问分支详情卡（并回面板 / 丢弃 / 重新打开） =====
+console.log('用例 11：追问分支详情卡 —— 并回面板只列自有轮次、丢弃 / 重新打开、主会话忙时禁用')
+{
+	const baseTurns = [
+		{ turn: 1, seq: 10, closingSeq: 10, prompt: '继承的一轮', inherited: true, done: true },
+		{ turn: 2, seq: 20, closingSeq: 20, prompt: '自行轮2', answer: '答2', inherited: false, done: true },
+		{ turn: 3, seq: 30, closingSeq: 30, prompt: '自行轮3', answer: '答3', inherited: false, done: true },
+		{ turn: 4, seq: 40, closingSeq: 40, prompt: '自行轮4', answer: '答4', inherited: false, done: true },
+		{ turn: 5, seq: 50, closingSeq: 50, prompt: '被撤回的一轮', inherited: false, rewound: true, done: true },
+	]
+	const node = (over = {}) => Object.assign({
+		key: 'CO:2', kind: 'normal', branchKind: 'checkout', rewound: false, children: [],
+		entry: { turn: 2, prompt: '自行轮2', inherited: false, rewound: false },
+		session: Object.assign({
+			id: 'CO', cwd: '/x', title: '追问分支', parentId: 'A', forkTurn: 1,
+			checkout: { status: 'open', cutTurn: 1, question: '一个追问问题', nodes: {} },
+			turns: baseTurns,
+		}, over.session || {}),
+	}, over.node || {})
+	const calls = []
+	const extra = (more) => Object.assign({
+		parentTitle: '主会话A', mainBusy: false,
+		onMergeBranch: (n, turns) => { calls.push(['merge', n.session.id, turns]); return Promise.resolve() },
+		onDiscardBranch: (n) => { calls.push(['discard', n.session.id]) },
+		onReopenBranch: (n) => { calls.push(['reopen', n.session.id]) },
+	}, more || {})
+
+	const open = (n, more) => {
+		const card = openCard(n, extra(more))
+		card.card.fire(card.card.el, 'onDoubleClick')
+		return card
+	}
+
+	// 收起档就有问答徽标与状态
+	const closed = openCard(node(), extra())
+	check(closed.titles().some((title) => title === '一个追问问题'), '收起档带追问摘要徽标（title 是完整问题）')
+	closed.card.unmount()
+
+	// 展开档：并回主分支 / 丢弃两个动作，面板默认不出现
+	let c = open(node())
+	check(c.card.byText('并回主分支') !== undefined && c.card.byText('丢弃') !== undefined, '展开档有并回主分支与丢弃')
+	check(c.card.find((el) => el.props['data-dsh-chat-tree-merge-panel'] === '1') === undefined, '没点并回前面板不出现')
+	c.card.fire(c.card.byText('并回主分支'), 'onClick')
+	check(c.card.find((el) => el.props['data-dsh-chat-tree-merge-panel'] === '1') !== undefined, '点并回主分支出现面板')
+	check(c.card.byText('并回：主会话A') !== undefined, '面板明示并回目标')
+	check(c.card.byText('☐') !== undefined, '面板画了勾选框')
+
+	// 只列 !inherited && !rewound 的轮次：2/3/4 三条，1 与 5 不出现
+	const allTexts = c.card.all().map((el) => el.textContent).join(' | ')
+	check(!allTexts.includes('继承的一轮') && !allTexts.includes('被撤回的一轮'), '继承轮与撤回轮不列进并回面板')
+	check(c.card.byText('并回所选（0）') !== undefined, '未勾选时按钮显示 0')
+
+	// 勾选第 2 轮 → 按钮计数变化 → 提交落到 onMergeBranch
+	const rows = c.card.all().filter((el) => el.tag === 'div' && String(el.props.title || '').startsWith('勾选'))
+	check(rows.length === 3, `面板该列 3 个可并回轮次，实际 ${rows.length}`)
+	c.card.fire(rows[0], 'onClick')
+	check(c.card.byText('并回所选（1）') !== undefined, '勾选一轮后按钮显示 1')
+	c.card.fire(c.card.byText('并回所选（1）'), 'onClick')
+	await tick()
+	check(calls.length === 1 && calls[0][0] === 'merge' && JSON.stringify(calls[0][2]) === '[2]', `并回调用带上了选中的轮次：${JSON.stringify(calls)}`)
+	check(c.card.byText('并回所选（0）') !== undefined, '提交后勾选清空')
+	c.card.unmount()
+
+	// 已并回 / 已丢弃的项不可选且标明状态
+	c = open(node({ session: { checkout: { status: 'open', cutTurn: 1, question: '一个追问问题', nodes: { 2: 'merged', 4: 'discarded' } } } }))
+	c.card.fire(c.card.byText('并回主分支'), 'onClick')
+	check(c.card.byText('已并回 · 答2') !== undefined, '已并回项显示已并回')
+	check(c.card.byText('已丢弃 · 答4') !== undefined, '已丢弃项显示已丢弃')
+	const row2 = c.card.all().find((el) => el.tag === 'div' && String(el.props.title || '').startsWith('已并回'))
+	check(row2 !== undefined, '已并回项 title 是已并回')
+	calls.length = 0
+	c.card.fire(row2, 'onClick')
+	check(c.card.byText('并回所选（0）') !== undefined, '已并回项不可再勾选')
+	c.card.unmount()
+
+	// 主会话在跑：按钮禁用并提示
+	c = open(node(), { mainBusy: true })
+	c.card.fire(c.card.byText('并回主分支'), 'onClick')
+	check(c.card.byText('主会话在跑，稍后再并回') !== undefined, 'mainBusy 时面板给出提示')
+	const rowsBusy = c.card.all().filter((el) => el.tag === 'div' && String(el.props.title || '').startsWith('勾选'))
+	c.card.fire(rowsBusy[0], 'onClick')
+	calls.length = 0
+	c.card.fire(c.card.byText('并回所选（1）'), 'onClick')
+	await tick()
+	check(calls.length === 0, 'mainBusy 时点并回所选不调用 onMergeBranch')
+	c.card.unmount()
+
+	// 丢弃调用 onDiscardBranch
+	c = open(node())
+	c.card.fire(c.card.byText('丢弃'), 'onClick')
+	await tick()
+	check(calls.some((one) => one[0] === 'discard' && one[1] === 'CO'), `丢弃调用 onDiscardBranch：${JSON.stringify(calls)}`)
+	c.card.unmount()
+
+	// 已并回 / 已丢弃的分支：只剩「重新打开」，点它调用 onReopenBranch
+	c = open(node({ session: { checkout: { status: 'merged', cutTurn: 1, question: '一个追问问题', nodes: { 2: 'merged', 3: 'merged' } } } }))
+	check(c.card.byTitle('已并回主会话，在下一次起轮时注入') !== undefined, '已并回徽标在')
+	check(c.card.byText('并回主分支') === undefined && c.card.byText('丢弃') === undefined, '已并回分支不再有并回/丢弃')
+	check(c.card.byText('重新打开') !== undefined, '已并回分支有重新打开')
+	calls.length = 0
+	c.card.fire(c.card.byText('重新打开'), 'onClick')
+	await tick()
+	check(calls.some((one) => one[0] === 'reopen' && one[1] === 'CO'), `重新打开调用 onReopenBranch：${JSON.stringify(calls)}`)
+	c.card.unmount()
+
+	c = open(node({ session: { checkout: { status: 'discarded', cutTurn: 1, question: '一个追问问题', nodes: {} } } }))
+	check(c.card.byTitle('已丢弃，可重新打开') !== undefined, '已丢弃徽标在')
+	check(c.card.byText('重新打开') !== undefined && c.card.byText('丢弃') === undefined, '已丢弃分支只有重新打开')
+	c.card.unmount()
+}
+
+// ===== 用例 12：多智能体分叉只读 =====
+console.log('用例 12：多智能体分叉只读 —— 不渲染 ＋ / 分离 / 删除 / 并回 / 丢弃')
+{
+	const subNode = {
+		key: 'S:1', kind: 'normal', branchKind: 'subagent', rewound: false, children: [], cut: true, isEmpty: true,
+		entry: { turn: 1, prompt: '子代理任务', inherited: false, rewound: false },
+		session: {
+			id: 'S', cwd: '/x', title: '子代理', parentId: 'A', origin: 'subagent', delegationDepth: 1,
+			turns: [{ turn: 1, seq: 10, closingSeq: 10, prompt: '子代理任务', done: true, inherited: false }],
+		},
+	}
+	const card = openCard(subNode, { detachable: true, canDelete: true, targets: [{ tree: 'T', title: '其它树', turns: 2 }] })
+	card.card.fire(card.card.el, 'onDoubleClick')
+	check(card.titles().includes('多智能体分叉（只读）'), '子代理节点带只读徽标（title 说明只读）')
+	check(card.card.byTitle(FORK) === undefined, '子代理不渲染 ＋')
+	check(card.card.byTitle(DETACH) === undefined, '子代理不渲染分离')
+	check(card.card.byTitle(DELETE) === undefined, '子代理不渲染删除')
+	check(card.card.byTitle('收藏这个节点（树上变成黄色五角星）') !== undefined, '收藏按钮不受只读影响')
+	check(card.card.byText('并回主分支') === undefined && card.card.byText('丢弃') === undefined, '子代理不渲染并回/丢弃')
+	card.card.unmount()
+}
+
 // 焦点守卫挂在 document 上的监听，卸载后必须摘干净
 await tick()
 check(dom.document.listenerCount('pointerdown') === 0, `卸载后 document 上还留着 ${dom.document.listenerCount('pointerdown')} 个 pointerdown 监听`)

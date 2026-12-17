@@ -5,6 +5,7 @@
  * 尤其是"x 与当前在哪条分支无关"这一条。
  */
 import { indexOf, keyOf, rootKeyOf } from './tree.js'
+import { branchKindOf } from './fork-kind.js'
 
 /**
  * 把一棵对话树摊成带 (column, depth) 坐标的节点图。一个节点 = (会话, 自有轮次)。
@@ -49,7 +50,7 @@ export function buildGraph(sessions, currentId, cuts, adopted, tree) {
 	const heads = ordered.filter((session) => session.parentId === undefined || !byId.has(session.parentId))
 	const eldest = heads.reduce((best, session) => (best === undefined || (session.createdAt || 0) < (best.createdAt || 0) ? session : best), undefined)
 	const treeId = typeof tree === 'string' && tree.length > 0 ? tree : eldest && eldest.id
-	const root = { key: rootKeyOf(treeId), kind: 'empty', session: ordered[0], entry: undefined, parent: undefined, children: [], depth: 0 }
+	const root = { key: rootKeyOf(treeId), kind: 'empty', branchKind: 'main', session: ordered[0], entry: undefined, parent: undefined, children: [], depth: 0 }
 	let nodes = [root]
 	const nodeOf = new Map()
 	const attachOf = new Map() // 会话 → 它挂在哪个节点下
@@ -81,6 +82,9 @@ export function buildGraph(sessions, currentId, cuts, adopted, tree) {
 			const parent = rewound ? previous : live
 			const node = {
 				key: keyOf(session.id, entry.turn), kind: entry.compact ? 'compact' : 'normal',
+				// 分叉种类与视觉角色 `kind` 分开：`kind` 是 empty/normal/compact/unread，
+				// `branchKind` 是 main/fork/checkout/subagent（只读、徽标、并回面板看它）。
+				branchKind: branchKindOf(session), checkout: session.checkout,
 				session, entry, rewound, parent, children: [], depth: parent.depth + 1,
 			}
 			parent.children.push(node)

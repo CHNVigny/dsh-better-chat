@@ -573,6 +573,121 @@ export function FavIconRow(props) {
  * 向左滑出（导轨贴着聊天区右缘，右边没有空间）。常驻挂载，否则过渡播不出来。
  * 自带 onMouseEnter 取消关闭计时，不然鼠标还没走到 ＋ 就消失了。
  */
+/**
+ * 并回 / 丢弃 / 重新打开的错误码 → 一句人话（详情卡里用）。
+ * @param error - Error 或字符串
+ * @returns 文案
+ */
+export function checkoutErrorText(error) {
+	const code = String((error && error.message) || error || '')
+	const map = {
+		'merge/main-busy': '主会话在跑，稍后再并回',
+		'merge/stale': '界面数据旧了，刷新页面后再试',
+		'merge/no-nodes': '请至少选一个可并回的轮次',
+		'merge/branch-closed': '分支已关闭，先重新打开',
+		'merge/parent-gone': '父会话不存在了',
+		'merge/inject-unavailable': '当前环境不支持并回注入',
+	}
+	if (map[code] !== undefined) return map[code]
+	return code !== '' ? `并回失败：${code}` : '并回失败'
+}
+
+/**
+ * 并回面板：列出这条追问分支里能并回的自有轮次，勾选后并回父会话。
+ *
+ * 只列 `!inherited && !rewound` 的轮次（设计稿 §2.4）。已并回的项不可再选，
+ * 已丢弃的项灰显。没有「立即消化」选项 —— 并回只在下一次起轮时延迟注入。
+ * @param props - `{node, parentTitle, mainBusy, onMerge(turns)}`
+ */
+export function BranchMergePanel(props) {
+	const node = props.node
+	const turns = (node && node.session && Array.isArray(node.session.turns) ? node.session.turns : [])
+		.filter((entry) => entry && entry.inherited !== true && entry.rewound !== true)
+	const marks = node && node.session && node.session.checkout && node.session.checkout.nodes ? node.session.checkout.nodes : {}
+	const [picked, setPicked] = react.useState({})
+	const [busy, setBusy] = react.useState(false)
+	const [error, setError] = react.useState(null)
+
+	const toggle = (turn) => {
+		if (marks[turn] === 'merged' || marks[turn] === 'discarded') return
+		setPicked((previous) => {
+			const next = Object.assign({}, previous)
+			if (next[turn] === true) delete next[turn]
+			else next[turn] = true
+			return next
+		})
+	}
+	const selected = turns.filter((entry) => picked[entry.turn] === true && marks[entry.turn] !== 'merged' && marks[entry.turn] !== 'discarded').map((entry) => entry.turn)
+	const blocked = props.mainBusy === true
+	const submit = async () => {
+		if (busy || blocked || selected.length === 0) return
+		setBusy(true)
+		setError(null)
+		try {
+			await props.onMerge(selected)
+			setBusy(false)
+			setPicked({})
+		} catch (failure) {
+			setBusy(false)
+			setError(checkoutErrorText(failure))
+		}
+	}
+
+	return h('div', {
+		key: 'branch-merge',
+		'data-dsh-chat-tree-merge-panel': '1',
+		style: {
+			display: 'flex', flexDirection: 'column', gap: '4px', width: '100%', marginTop: '8px',
+			paddingTop: '6px', borderTop: `1px dashed ${C.line}`,
+		},
+	}, [
+		h('div', { key: 'target', style: { fontSize: '11px', color: C.text } }, `并回：${props.parentTitle || '父会话'}`),
+		h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: '2px', maxHeight: '32vh', overflowY: 'auto' } },
+			turns.length === 0
+				? h('div', { key: 'none', style: { fontSize: '11px', color: C.muted } }, '没有可并回的轮次')
+				: turns.map((entry) => {
+					const mark = marks[entry.turn]
+					const done = mark === 'merged'
+					const dropped = mark === 'discarded'
+					const on = picked[entry.turn] === true && !done && !dropped
+					const previewRaw = typeof entry.answer === 'string' && entry.answer !== '' ? entry.answer : (entry.prompt || '')
+					const preview = previewRaw.length > 22 ? `${previewRaw.slice(0, 22)}…` : previewRaw
+					return h('div', {
+						key: `turn-${entry.turn}`,
+						title: done ? '已并回' : dropped ? '已丢弃' : '勾选这一轮并回',
+						style: {
+							display: 'flex', alignItems: 'center', gap: '6px', padding: '3px 4px', borderRadius: '4px',
+							cursor: done || dropped ? 'not-allowed' : 'pointer', opacity: done || dropped ? 0.5 : 1,
+							fontSize: '11.5px',
+						},
+						onClick: () => toggle(entry.turn),
+					}, [
+						h('span', { key: 'box', style: { flex: '0 0 auto', color: on ? C.accent : C.muted } }, on ? '☑' : done ? '✔' : '☐'),
+						h('span', { key: 'no', style: { flex: '0 0 auto', color: C.muted, fontVariantNumeric: 'tabular-nums' } }, `#${entry.turn}`),
+						h('span', { key: 'preview', style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, done ? `已并回 · ${preview}` : dropped ? `已丢弃 · ${preview}` : preview),
+					])
+				})),
+		blocked
+			? h('div', { key: 'busy', style: { fontSize: '11px', color: C.muted } }, '主会话在跑，稍后再并回')
+			: null,
+		error === null ? null : h('div', { key: 'error', style: { fontSize: '11px', color: DANGER } }, error),
+		h('div', { key: 'go', style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px' } }, [
+			h('span', {
+				key: 'submit',
+				role: 'button',
+				style: Object.assign({
+					flex: '0 0 auto', cursor: busy || blocked || selected.length === 0 ? 'not-allowed' : 'pointer',
+					fontSize: '11.5px', lineHeight: '20px', padding: '0 9px', borderRadius: '4px',
+					border: `1px solid ${busy || blocked || selected.length === 0 ? C.line : C.accent}`,
+					color: busy || blocked || selected.length === 0 ? C.muted : C.accent,
+					opacity: busy || blocked || selected.length === 0 ? 0.5 : 1,
+				}, TAPPABLE),
+				onClick: (event) => { if (event && event.stopPropagation) event.stopPropagation(); submit() },
+			}, busy ? '并回中…' : `并回所选（${selected.length}）`),
+		]),
+	])
+}
+
 export function Detail(props) {
 	const { node, y, railWidth, labels, hold, release } = props
 	// 卡片锚在那个点上（cardAnchor 算好了送过来），不是锚在整条导轨的左缘。
@@ -581,6 +696,8 @@ export function Detail(props) {
 	const [expanded, setExpanded] = react.useState(false)
 	const [draft, setDraft] = react.useState(null)
 	const [merging, setMerging] = react.useState(false)
+	// 并回面板（追问分支）：展开档点「并回主分支」才露面
+	const [mergingBranch, setMergingBranch] = react.useState(false)
 	// 删除按了第一下、正在等第二下。是"对**这个**节点"的第一下：换节点、收起卡片都要清。
 	const [confirming, setConfirming] = react.useState(false)
 	// 名字框里有没有光标。和 `dirty` 一起决定"这张卡现在不许关、也不许换点"。
@@ -593,6 +710,7 @@ export function Detail(props) {
 	react.useEffect(() => {
 		setExpanded(false)
 		setMerging(false)
+		setMergingBranch(false)
 		setConfirming(false)
 		setDraft(null)
 		setNote(null)
@@ -601,6 +719,7 @@ export function Detail(props) {
 	// 卡片一收起（双击、点外面、保存），还没按第二下的删除就作废
 	react.useEffect(() => {
 		if (!expanded) setConfirming(false)
+		if (!expanded) setMergingBranch(false)
 	}, [expanded])
 
 	const shown = node !== null
@@ -611,6 +730,14 @@ export function Detail(props) {
 	const text = labels[key] || fallback
 	const dirty = isDirty(draft, text)
 	const starred = shown && (props.favorites || new Set()).has(key)
+	// 多智能体分叉只读（不渲染改树形 / 开分支 / 删除 / 并回 / 丢弃）
+	const readonly = shown && node.branchKind === 'subagent'
+	// 追问 checkout 分支：账本摘要挂在 session.checkout 上（collect 给的）
+	const isCheckout = shown && node.branchKind === 'checkout' && node.session.checkout !== null && typeof node.session.checkout === 'object'
+	const checkoutStatus = isCheckout ? node.session.checkout.status : undefined
+	const checkoutQuestion = isCheckout && typeof node.session.checkout.question === 'string' ? node.session.checkout.question.replace(/\s+/g, ' ').trim() : ''
+	const mergedNodes = isCheckout ? Object.values(node.session.checkout.nodes || {}).filter((value) => value === 'merged').length : 0
+	const runBranch = (action) => Promise.resolve().then(action).catch((failure) => setNote(checkoutErrorText(failure)))
 
 	// 正在改名时，**整张卡锁住**：鼠标走开不关、换点不换。
 	// 否则手一滑划过别的点，刚敲的名字就没了 —— 而它连个"没保存"的提示都来不及给。
@@ -732,6 +859,10 @@ export function Detail(props) {
 		node.session.contextMissing !== true || !isBranchHead(node)
 			? null
 			: tag('c', '无上下文', '开这条分支时没能继承 Claude 那边的记忆，所以它不记得岔路点之前的对话。\n（多半是开分支那一刻父对话正在运行 —— 读它的记录会打断那一轮。）'),
+		readonly ? tag('ro', '只读', '多智能体分叉（只读）') : null,
+		!isCheckout ? null : tag('q', `追问 · ${checkoutQuestion.length > 12 ? `${checkoutQuestion.slice(0, 12)}…` : checkoutQuestion || '分支'}`, checkoutQuestion || '追问分支'),
+		!isCheckout || checkoutStatus !== 'merged' ? null : tag('mg', `已并回 ${mergedNodes} 个节点`, '已并回主会话，在下一次起轮时注入'),
+		!isCheckout || checkoutStatus !== 'discarded' ? null : tag('dc', '已丢弃', '已丢弃，可重新打开'),
 		// 展开档里名字搬进了下面那个框，这里就淡下去 —— 同一个名字摆两遍没必要抢眼。
 		h('span', {
 			key: 't',
@@ -743,24 +874,24 @@ export function Detail(props) {
 		// 改树形那三颗：只有展开档才露面，但露面时和 ＋ / ☆ 并排在这一行。
 		// ⚠️ 有未保存的草稿时一律灰掉：它们每一个都会触发重画，而重画就意味着草稿悄悄没了。
 		//    只是光标停在框里、还没改动的话不灰 —— 那会儿没东西可丢，灰掉纯属碍事。
-		!expanded || node.cut !== true
+		readonly || !expanded || node.cut !== true
 			? null
 			: dirty
 				? blocked('⇤', '先保存或放弃这次改名')
 				: button('⇤', '把这条支线接回原来那棵树', () => props.onJoin(node)),
-		!expanded || !props.detachable
+		readonly || !expanded || !props.detachable
 			? null
 			: dirty
 				? blocked('⇥', '先保存或放弃这次改名')
 				: button('⇥', '把这条支线拆成独立的一棵树', () => props.onDetach(node)),
 		// 合并整棵对话。挂在树根那个空节点上：合并是**整棵树对整棵树**的，
 		// 不是某个节点对某个节点，挂在中间任何一个节点上都会让人以为"接到这儿"。
-		!expanded || !isEmpty || (props.targets || []).length === 0
+		readonly || !expanded || !isEmpty || (props.targets || []).length === 0
 			? null
 			: dirty
 				? blocked('⊕', '先保存或放弃这次改名')
 				: button(merging ? '×' : '⊕', merging ? '收起' : '把别的对话合并进这棵树', () => setMerging(!merging)),
-		branchAction(node) === 'none'
+		readonly || branchAction(node) === 'none'
 			? null
 			: dirty
 				? blocked('＋', '先保存或放弃这次改名')
@@ -779,7 +910,7 @@ export function Detail(props) {
 		// （只有支线头一个节点能删，删的是整条支线 = 归档）。**第一下不删**，摊开下面那行确认，
 		// 第二下才叫 onDelete —— 这是全卡片唯一会让东西从树上消失的动作。
 		// 宿主没有归档服务（canDelete 为 false）就整颗不画：画一颗永远灰的只会招来"为什么按不了"。
-		!expanded || props.canDelete !== true
+		readonly || !expanded || props.canDelete !== true
 			? null
 			: dirty
 				? blocked('✕', '先保存或放弃这次改名')
@@ -835,6 +966,28 @@ export function Detail(props) {
 			word('保存', '保存这个名字（回车也行）', () => { commit(draft); setTyping(false); setExpanded(false) }, true),
 		]),
 		iconRow,
+		!isCheckout || !expanded || dirty
+			? null
+			: h('div', {
+				key: 'checkout',
+				style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', gap: `${ROOM}px`, width: '100%', marginTop: `${ROOM}px` },
+			}, checkoutStatus === 'open'
+				? [
+					word(mergingBranch ? '收起' : '并回主分支', '把选中的追问轮次并回父会话（下一次起轮时注入）', () => setMergingBranch(!mergingBranch), true),
+					word('丢弃', '丢弃整条追问分支（不删会话，可重新打开）', () => { runBranch(() => props.onDiscardBranch(node)) }, DANGER),
+				]
+				: [
+					word('重新打开', '重新打开这条分支', () => { runBranch(() => props.onReopenBranch(node)) }, true),
+				]),
+		!isCheckout || !expanded || !mergingBranch || dirty
+			? null
+			: h(BranchMergePanel, {
+				key: 'branch-merge-panel',
+				node,
+				parentTitle: props.parentTitle,
+				mainBusy: props.mainBusy === true,
+				onMerge: (turns) => props.onMergeBranch(node, turns),
+			}),
 	]
 
 	// ===== 删除的确认行 =====

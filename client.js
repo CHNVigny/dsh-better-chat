@@ -796,6 +796,37 @@ window.__ModuleLoader__.load({
 		const ROOT_KEY = 'root'
 
 		/**
+		 * 沿父链往上走，能不能碰到一个在 `visible` 里的会话。
+		 *
+		 * 子代理分叉默认不在可见集里（它们不在侧栏列表里），但如果它的祖先会话可见，
+		 * 整条子代理支线也要画出来（只读）。带防环 guard：手改坏的 shape / 循环 parentId
+		 * 不能把建图或可见性判断挂死。
+		 * @param session - 待检查的会话记录
+		 * @param visible - 可见会话 id 集合
+		 * @param byId - 会话 id → 会话记录
+		 * @returns 自己或祖先在 visible 里就是 true
+		 */
+		function reachesVisibleAncestor(session, visible, byId) {
+			if (session === null || typeof session !== 'object' || !(visible instanceof Set)) return false
+			const lookup = (id) => {
+				if (byId instanceof Map) return byId.get(id)
+				if (byId !== null && typeof byId === 'object') return byId[id]
+				return undefined
+			}
+			const seen = new Set()
+			let at = session
+			while (at !== null && at !== undefined && typeof at === 'object') {
+				const id = at.id
+				if (typeof id !== 'string' || seen.has(id)) return false
+				seen.add(id)
+				if (visible.has(id)) return true
+				if (typeof at.parentId !== 'string') return false
+				at = lookup(at.parentId)
+			}
+			return false
+		}
+
+		/**
 		 * 某棵树的树根空节点 key。
 		 * @param sessionId - 这棵树的树根会话 id（合并过的树用被并进去那棵的，即 `treeOf` 给的编号）
 		 * @returns `root:<sessionId>`
@@ -1332,6 +1363,45 @@ window.__ModuleLoader__.load({
 			return undefined
 		}
 
+		// ===== fork-kind.js ============================================
+
+		/**
+		 * 分叉种类：主分支 / 普通 fork / 追问 checkout / 多智能体 subagent。
+		 *
+		 * 和 host 半的 `src/host/fork-kind.js` 同一口径：子代理的门禁是
+		 * `origin === 'subagent' || delegationDepth > 0`。checkout 的权威标记是
+		 * branches.json 的账本（collect 会把它放进会话记录的 `checkout` 字段），
+		 * 不能只靠 parentId —— 原生 fork 也带 parentId / forkTurn。
+		 */
+
+		/**
+		 * 是不是多智能体分叉（subagent）。
+		 * @param session - 会话记录（`/outlines` 的一条，或带 `header` 的原始 header）
+		 * @returns 命中子代理门禁就是 true
+		 */
+		function isSubagentFork(session) {
+			if (session === null || typeof session !== 'object') return false
+			const origin = session.origin !== undefined ? session.origin : session.header && session.header.origin
+			const depth = session.delegationDepth !== undefined ? session.delegationDepth : session.header && session.header.delegationDepth
+			return origin === 'subagent' || (typeof depth === 'number' && depth > 0)
+		}
+
+		/**
+		 * 节点的分叉种类。
+		 *
+		 * 注意：不复用已有的 `kind` 字段 —— 那是视觉角色（empty / normal / compact / unread），
+		 * 树上的点按它选形状和颜色。这里另起 `branchKind`，两种语义不打架。
+		 * @param session - 会话记录
+		 * @returns `'checkout' | 'subagent' | 'fork' | 'main'`
+		 */
+		function branchKindOf(session) {
+			if (session === null || typeof session !== 'object') return 'main'
+			if (session.checkout !== undefined && session.checkout !== null) return 'checkout'
+			if (isSubagentFork(session)) return 'subagent'
+			if (session.parentId !== undefined || session.forkTurn !== undefined) return 'fork'
+			return 'main'
+		}
+
 		// ===== fold.js =================================================
 
 		/**
@@ -1566,7 +1636,7 @@ window.__ModuleLoader__.load({
 			const heads = ordered.filter((session) => session.parentId === undefined || !byId.has(session.parentId))
 			const eldest = heads.reduce((best, session) => (best === undefined || (session.createdAt || 0) < (best.createdAt || 0) ? session : best), undefined)
 			const treeId = typeof tree === 'string' && tree.length > 0 ? tree : eldest && eldest.id
-			const root = { key: rootKeyOf(treeId), kind: 'empty', session: ordered[0], entry: undefined, parent: undefined, children: [], depth: 0 }
+			const root = { key: rootKeyOf(treeId), kind: 'empty', branchKind: 'main', session: ordered[0], entry: undefined, parent: undefined, children: [], depth: 0 }
 			let nodes = [root]
 			const nodeOf = new Map()
 			const attachOf = new Map() // 会话 → 它挂在哪个节点下
@@ -1598,6 +1668,9 @@ window.__ModuleLoader__.load({
 					const parent = rewound ? previous : live
 					const node = {
 						key: keyOf(session.id, entry.turn), kind: entry.compact ? 'compact' : 'normal',
+						// 分叉种类与视觉角色 `kind` 分开：`kind` 是 empty/normal/compact/unread，
+						// `branchKind` 是 main/fork/checkout/subagent（只读、徽标、并回面板看它）。
+						branchKind: branchKindOf(session), checkout: session.checkout,
 						session, entry, rewound, parent, children: [], depth: parent.depth + 1,
 					}
 					parent.children.push(node)
@@ -3705,6 +3778,103 @@ window.__ModuleLoader__.load({
 			return String(id).slice(8, 14)
 		}
 
+		// ===== checkout-store.js =======================================
+
+		/**
+		 * 追问分支的共享刷新信号 + 最近一次 `/outlines` 快照。
+		 *
+		 * 【为什么是模块级 store】尾部条目（`conversation.chat.turnTail`）挂在聊天区里，
+		 * 和 Rail 不在同一棵 React 子树。并回 / 丢弃 / 重新打开都**不改变会话列表**，
+		 * `listStamp` 不变 → `useOutlines` 不会重拉 → 占位行永远不出现。所以写操作成功后
+		 * 必须 `bump()` 一次，让 `useOutlines` 重新拉 `/outlines`；拉回来的结果 `publish`
+		 * 到这里，尾部条目只读这里，不自己发请求。
+		 */
+
+		const state = {
+			outlines: undefined,
+			cwd: undefined,
+			error: undefined,
+			version: 0,
+			nonce: 0,
+		}
+
+		/** 订阅者集合（Rail 的 useOutlines、尾部组件等）。 */
+		const listeners = new Set()
+
+		/** 通知所有订阅者。单个回调抛错不拦别的（一个组件坏了不能拖死整条刷新链）。 */
+		function notify() {
+			state.version += 1
+			for (const listener of [...listeners]) {
+				try {
+					listener()
+				} catch {
+					// 单个订阅者出错不打断其余刷新；浏览器半不许 console.*（lint 规矩）
+				}
+			}
+		}
+
+		/** 顶层 `branches` 可能是数组（`/outlines` 现在的形状）也可能是对象（账本原样），统一成数组。 */
+		function branchesList(outlines) {
+			const branches = outlines && outlines.branches
+			if (Array.isArray(branches)) return branches.filter((branch) => branch !== null && typeof branch === 'object')
+			if (branches !== null && typeof branches === 'object') {
+				return Object.entries(branches).map(([id, branch]) => Object.assign({ id }, branch)).filter((branch) => typeof branch.id === 'string')
+			}
+			return []
+		}
+
+		/** 顶层 `merges`（只该带 pending 的）统一成数组。 */
+		function mergesList(outlines) {
+			const merges = outlines && outlines.merges
+			if (Array.isArray(merges)) return merges.filter((merge) => merge !== null && typeof merge === 'object')
+			if (merges !== null && typeof merges === 'object') {
+				return Object.entries(merges).map(([id, merge]) => Object.assign({ id }, merge)).filter((merge) => typeof merge.id === 'string')
+			}
+			return []
+		}
+
+		const checkoutStore = {
+			/** 共享刷新信号：nonce +1，通知所有订阅者（useOutlines 会重拉）。 */
+			bump() {
+				state.nonce += 1
+				notify()
+			},
+			/** 当前 nonce（测试 / 调试用）。 */
+			getNonce() {
+				return state.nonce
+			},
+			/** 订阅刷新；返回退订函数。 */
+			subscribe(listener) {
+				if (typeof listener !== 'function') return () => {}
+				listeners.add(listener)
+				return () => listeners.delete(listener)
+			},
+			/** 最新快照（新对象，React 靠它判断要重画）。 */
+			getSnapshot() {
+				return { outlines: state.outlines, cwd: state.cwd, error: state.error, nonce: state.nonce, version: state.version }
+			},
+			/** useOutlines 每次成功拉取后调用：记下最新大纲。 */
+			publish(outlines, cwd) {
+				state.outlines = outlines
+				state.cwd = cwd
+				state.error = undefined
+				notify()
+			},
+			/** useOutlines 拉取失败时调用：记下错误，但保留上一次的大纲。 */
+			setError(error) {
+				state.error = error
+				notify()
+			},
+			/** 测试用：清空 store。 */
+			reset() {
+				state.outlines = undefined
+				state.cwd = undefined
+				state.error = undefined
+				state.nonce = 0
+				notify()
+			},
+		}
+
 		// ===== hooks.js ================================================
 
 		/**
@@ -4170,7 +4340,28 @@ window.__ModuleLoader__.load({
 		function useOutlines(cwd, listState, nonce) {
 			const [data, setData] = react.useState(undefined)
 			const [again, setAgain] = react.useState(0)
+			// 共享刷新信号（checkoutStore.bump）：并回 / 丢弃 / 重新打开不改会话列表，stamp 不变，
+			// 只有这里订阅了 nonce 才能在写操作成功后重拉。
+			const [shared, setShared] = react.useState(() => checkoutStore.getNonce())
+			react.useEffect(() => checkoutStore.subscribe(() => setShared(checkoutStore.getNonce())), [])
 			const stamp = listStamp(listState)
+			// 有会话从 running 变回 idle：让尾部条目重拉一次，把已经消费的 pending merge 换掉。
+			const runningIds = () => {
+				const ids = []
+				for (const id of (listState && listState.ids) || []) {
+					const item = listState.byId && listState.byId[id]
+					if (item && item.running === true) ids.push(id)
+				}
+				return ids
+			}
+			const runningSeen = react.useRef(new Set(runningIds()))
+			react.useEffect(() => {
+				const next = new Set(runningIds())
+				let settled = false
+				for (const id of runningSeen.current) if (!next.has(id)) settled = true
+				runningSeen.current = next
+				if (settled) checkoutStore.bump()
+			}, [stamp])
 			// 有会话从"在跑"变成"跑完"：跑完那一刻列表先变、日志后落盘，紧跟着的那次重拉可能
 			// 还读到旧 revision；隔一会儿再拉一次兜底（settleDelay 的说明）。
 			const runningNow = runningCount(listState)
@@ -4192,20 +4383,25 @@ window.__ModuleLoader__.load({
 							adoptLabels(body && body.labels) // 标注以宿主为准，本地只是缓存
 							// 盖上"这是哪个目录的"：拉取期间保留旧数据，Rail 靠这个字段分清手里那份是不是当前目录的
 							// （切目录后、新数据到之前拿旧目录的树顶着，就是"另一组对话了树还是原来的"）。
-							setData(tagOutlines(body, cwd))
+							const tagged = tagOutlines(body, cwd)
+							// 尾部条目（占位行 / 追问入口）读的是这里发布出去的大纲，不自己发请求。
+							checkoutStore.publish(tagged, cwd)
+							setData(tagged)
 						})
 						.catch((error) => {
 							warn('拉大纲失败，树停在上一帧', error)
+							const message = String((error && error.message) || error)
+							checkoutStore.setError(message)
 							// 拉不到也要让界面知道为什么：以前这里静悄悄，整条树直接消失。
 							// 出错那份也盖上目录：旧目录的数据带着新目录的错，Rail 才知道该报错而不是顶旧树。
-							if (alive) setData((previous) => tagOutlines(Object.assign({}, previous || { sessions: [] }, { error: String((error && error.message) || error) }), cwd))
+							if (alive) setData((previous) => tagOutlines(Object.assign({}, previous || { sessions: [] }, { error: message }), cwd))
 						})
 				}, 120)
 				return () => {
 					alive = false
 					clearTimeout(timer)
 				}
-			}, [cwd, stamp, nonce, again])
+			}, [cwd, stamp, nonce, shared, again])
 
 			// host 说"这条会话正在跑，这次没敢读它的撤回记录"（读旁车会打断那一轮，见 src/host/rewind.js）。
 			// 撤回不写 dsh 日志，会话列表一点动静都没有，**不自己回来拉就永远等不到**：
@@ -4453,6 +4649,16 @@ window.__ModuleLoader__.load({
 				}
 			}
 			return soonest
+		}
+
+		/**
+		 * 订阅 checkoutStore 里的最新 `/outlines` 快照（尾部条目用）。
+		 * @returns `{outlines, cwd, error, nonce, version}`
+		 */
+		function useCheckout() {
+			const [snapshot, setSnapshot] = react.useState(() => checkoutStore.getSnapshot())
+			react.useEffect(() => checkoutStore.subscribe(() => setSnapshot(checkoutStore.getSnapshot())), [])
+			return snapshot
 		}
 
 		// ===== sidebar.js ==============================================
@@ -5818,6 +6024,121 @@ window.__ModuleLoader__.load({
 		 * 向左滑出（导轨贴着聊天区右缘，右边没有空间）。常驻挂载，否则过渡播不出来。
 		 * 自带 onMouseEnter 取消关闭计时，不然鼠标还没走到 ＋ 就消失了。
 		 */
+		/**
+		 * 并回 / 丢弃 / 重新打开的错误码 → 一句人话（详情卡里用）。
+		 * @param error - Error 或字符串
+		 * @returns 文案
+		 */
+		function checkoutErrorText(error) {
+			const code = String((error && error.message) || error || '')
+			const map = {
+				'merge/main-busy': '主会话在跑，稍后再并回',
+				'merge/stale': '界面数据旧了，刷新页面后再试',
+				'merge/no-nodes': '请至少选一个可并回的轮次',
+				'merge/branch-closed': '分支已关闭，先重新打开',
+				'merge/parent-gone': '父会话不存在了',
+				'merge/inject-unavailable': '当前环境不支持并回注入',
+			}
+			if (map[code] !== undefined) return map[code]
+			return code !== '' ? `并回失败：${code}` : '并回失败'
+		}
+
+		/**
+		 * 并回面板：列出这条追问分支里能并回的自有轮次，勾选后并回父会话。
+		 *
+		 * 只列 `!inherited && !rewound` 的轮次（设计稿 §2.4）。已并回的项不可再选，
+		 * 已丢弃的项灰显。没有「立即消化」选项 —— 并回只在下一次起轮时延迟注入。
+		 * @param props - `{node, parentTitle, mainBusy, onMerge(turns)}`
+		 */
+		function BranchMergePanel(props) {
+			const node = props.node
+			const turns = (node && node.session && Array.isArray(node.session.turns) ? node.session.turns : [])
+				.filter((entry) => entry && entry.inherited !== true && entry.rewound !== true)
+			const marks = node && node.session && node.session.checkout && node.session.checkout.nodes ? node.session.checkout.nodes : {}
+			const [picked, setPicked] = react.useState({})
+			const [busy, setBusy] = react.useState(false)
+			const [error, setError] = react.useState(null)
+
+			const toggle = (turn) => {
+				if (marks[turn] === 'merged' || marks[turn] === 'discarded') return
+				setPicked((previous) => {
+					const next = Object.assign({}, previous)
+					if (next[turn] === true) delete next[turn]
+					else next[turn] = true
+					return next
+				})
+			}
+			const selected = turns.filter((entry) => picked[entry.turn] === true && marks[entry.turn] !== 'merged' && marks[entry.turn] !== 'discarded').map((entry) => entry.turn)
+			const blocked = props.mainBusy === true
+			const submit = async () => {
+				if (busy || blocked || selected.length === 0) return
+				setBusy(true)
+				setError(null)
+				try {
+					await props.onMerge(selected)
+					setBusy(false)
+					setPicked({})
+				} catch (failure) {
+					setBusy(false)
+					setError(checkoutErrorText(failure))
+				}
+			}
+
+			return h('div', {
+				key: 'branch-merge',
+				'data-dsh-chat-tree-merge-panel': '1',
+				style: {
+					display: 'flex', flexDirection: 'column', gap: '4px', width: '100%', marginTop: '8px',
+					paddingTop: '6px', borderTop: `1px dashed ${C.line}`,
+				},
+			}, [
+				h('div', { key: 'target', style: { fontSize: '11px', color: C.text } }, `并回：${props.parentTitle || '父会话'}`),
+				h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: '2px', maxHeight: '32vh', overflowY: 'auto' } },
+					turns.length === 0
+						? h('div', { key: 'none', style: { fontSize: '11px', color: C.muted } }, '没有可并回的轮次')
+						: turns.map((entry) => {
+							const mark = marks[entry.turn]
+							const done = mark === 'merged'
+							const dropped = mark === 'discarded'
+							const on = picked[entry.turn] === true && !done && !dropped
+							const previewRaw = typeof entry.answer === 'string' && entry.answer !== '' ? entry.answer : (entry.prompt || '')
+							const preview = previewRaw.length > 22 ? `${previewRaw.slice(0, 22)}…` : previewRaw
+							return h('div', {
+								key: `turn-${entry.turn}`,
+								title: done ? '已并回' : dropped ? '已丢弃' : '勾选这一轮并回',
+								style: {
+									display: 'flex', alignItems: 'center', gap: '6px', padding: '3px 4px', borderRadius: '4px',
+									cursor: done || dropped ? 'not-allowed' : 'pointer', opacity: done || dropped ? 0.5 : 1,
+									fontSize: '11.5px',
+								},
+								onClick: () => toggle(entry.turn),
+							}, [
+								h('span', { key: 'box', style: { flex: '0 0 auto', color: on ? C.accent : C.muted } }, on ? '☑' : done ? '✔' : '☐'),
+								h('span', { key: 'no', style: { flex: '0 0 auto', color: C.muted, fontVariantNumeric: 'tabular-nums' } }, `#${entry.turn}`),
+								h('span', { key: 'preview', style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, done ? `已并回 · ${preview}` : dropped ? `已丢弃 · ${preview}` : preview),
+							])
+						})),
+				blocked
+					? h('div', { key: 'busy', style: { fontSize: '11px', color: C.muted } }, '主会话在跑，稍后再并回')
+					: null,
+				error === null ? null : h('div', { key: 'error', style: { fontSize: '11px', color: DANGER } }, error),
+				h('div', { key: 'go', style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px' } }, [
+					h('span', {
+						key: 'submit',
+						role: 'button',
+						style: Object.assign({
+							flex: '0 0 auto', cursor: busy || blocked || selected.length === 0 ? 'not-allowed' : 'pointer',
+							fontSize: '11.5px', lineHeight: '20px', padding: '0 9px', borderRadius: '4px',
+							border: `1px solid ${busy || blocked || selected.length === 0 ? C.line : C.accent}`,
+							color: busy || blocked || selected.length === 0 ? C.muted : C.accent,
+							opacity: busy || blocked || selected.length === 0 ? 0.5 : 1,
+						}, TAPPABLE),
+						onClick: (event) => { if (event && event.stopPropagation) event.stopPropagation(); submit() },
+					}, busy ? '并回中…' : `并回所选（${selected.length}）`),
+				]),
+			])
+		}
+
 		function Detail(props) {
 			const { node, y, railWidth, labels, hold, release } = props
 			// 卡片锚在那个点上（cardAnchor 算好了送过来），不是锚在整条导轨的左缘。
@@ -5826,6 +6147,8 @@ window.__ModuleLoader__.load({
 			const [expanded, setExpanded] = react.useState(false)
 			const [draft, setDraft] = react.useState(null)
 			const [merging, setMerging] = react.useState(false)
+			// 并回面板（追问分支）：展开档点「并回主分支」才露面
+			const [mergingBranch, setMergingBranch] = react.useState(false)
 			// 删除按了第一下、正在等第二下。是"对**这个**节点"的第一下：换节点、收起卡片都要清。
 			const [confirming, setConfirming] = react.useState(false)
 			// 名字框里有没有光标。和 `dirty` 一起决定"这张卡现在不许关、也不许换点"。
@@ -5838,6 +6161,7 @@ window.__ModuleLoader__.load({
 			react.useEffect(() => {
 				setExpanded(false)
 				setMerging(false)
+				setMergingBranch(false)
 				setConfirming(false)
 				setDraft(null)
 				setNote(null)
@@ -5846,6 +6170,7 @@ window.__ModuleLoader__.load({
 			// 卡片一收起（双击、点外面、保存），还没按第二下的删除就作废
 			react.useEffect(() => {
 				if (!expanded) setConfirming(false)
+				if (!expanded) setMergingBranch(false)
 			}, [expanded])
 
 			const shown = node !== null
@@ -5856,6 +6181,14 @@ window.__ModuleLoader__.load({
 			const text = labels[key] || fallback
 			const dirty = isDirty(draft, text)
 			const starred = shown && (props.favorites || new Set()).has(key)
+			// 多智能体分叉只读（不渲染改树形 / 开分支 / 删除 / 并回 / 丢弃）
+			const readonly = shown && node.branchKind === 'subagent'
+			// 追问 checkout 分支：账本摘要挂在 session.checkout 上（collect 给的）
+			const isCheckout = shown && node.branchKind === 'checkout' && node.session.checkout !== null && typeof node.session.checkout === 'object'
+			const checkoutStatus = isCheckout ? node.session.checkout.status : undefined
+			const checkoutQuestion = isCheckout && typeof node.session.checkout.question === 'string' ? node.session.checkout.question.replace(/\s+/g, ' ').trim() : ''
+			const mergedNodes = isCheckout ? Object.values(node.session.checkout.nodes || {}).filter((value) => value === 'merged').length : 0
+			const runBranch = (action) => Promise.resolve().then(action).catch((failure) => setNote(checkoutErrorText(failure)))
 
 			// 正在改名时，**整张卡锁住**：鼠标走开不关、换点不换。
 			// 否则手一滑划过别的点，刚敲的名字就没了 —— 而它连个"没保存"的提示都来不及给。
@@ -5977,6 +6310,10 @@ window.__ModuleLoader__.load({
 				node.session.contextMissing !== true || !isBranchHead(node)
 					? null
 					: tag('c', '无上下文', '开这条分支时没能继承 Claude 那边的记忆，所以它不记得岔路点之前的对话。\n（多半是开分支那一刻父对话正在运行 —— 读它的记录会打断那一轮。）'),
+				readonly ? tag('ro', '只读', '多智能体分叉（只读）') : null,
+				!isCheckout ? null : tag('q', `追问 · ${checkoutQuestion.length > 12 ? `${checkoutQuestion.slice(0, 12)}…` : checkoutQuestion || '分支'}`, checkoutQuestion || '追问分支'),
+				!isCheckout || checkoutStatus !== 'merged' ? null : tag('mg', `已并回 ${mergedNodes} 个节点`, '已并回主会话，在下一次起轮时注入'),
+				!isCheckout || checkoutStatus !== 'discarded' ? null : tag('dc', '已丢弃', '已丢弃，可重新打开'),
 				// 展开档里名字搬进了下面那个框，这里就淡下去 —— 同一个名字摆两遍没必要抢眼。
 				h('span', {
 					key: 't',
@@ -5988,24 +6325,24 @@ window.__ModuleLoader__.load({
 				// 改树形那三颗：只有展开档才露面，但露面时和 ＋ / ☆ 并排在这一行。
 				// ⚠️ 有未保存的草稿时一律灰掉：它们每一个都会触发重画，而重画就意味着草稿悄悄没了。
 				//    只是光标停在框里、还没改动的话不灰 —— 那会儿没东西可丢，灰掉纯属碍事。
-				!expanded || node.cut !== true
+				readonly || !expanded || node.cut !== true
 					? null
 					: dirty
 						? blocked('⇤', '先保存或放弃这次改名')
 						: button('⇤', '把这条支线接回原来那棵树', () => props.onJoin(node)),
-				!expanded || !props.detachable
+				readonly || !expanded || !props.detachable
 					? null
 					: dirty
 						? blocked('⇥', '先保存或放弃这次改名')
 						: button('⇥', '把这条支线拆成独立的一棵树', () => props.onDetach(node)),
 				// 合并整棵对话。挂在树根那个空节点上：合并是**整棵树对整棵树**的，
 				// 不是某个节点对某个节点，挂在中间任何一个节点上都会让人以为"接到这儿"。
-				!expanded || !isEmpty || (props.targets || []).length === 0
+				readonly || !expanded || !isEmpty || (props.targets || []).length === 0
 					? null
 					: dirty
 						? blocked('⊕', '先保存或放弃这次改名')
 						: button(merging ? '×' : '⊕', merging ? '收起' : '把别的对话合并进这棵树', () => setMerging(!merging)),
-				branchAction(node) === 'none'
+				readonly || branchAction(node) === 'none'
 					? null
 					: dirty
 						? blocked('＋', '先保存或放弃这次改名')
@@ -6024,7 +6361,7 @@ window.__ModuleLoader__.load({
 				// （只有支线头一个节点能删，删的是整条支线 = 归档）。**第一下不删**，摊开下面那行确认，
 				// 第二下才叫 onDelete —— 这是全卡片唯一会让东西从树上消失的动作。
 				// 宿主没有归档服务（canDelete 为 false）就整颗不画：画一颗永远灰的只会招来"为什么按不了"。
-				!expanded || props.canDelete !== true
+				readonly || !expanded || props.canDelete !== true
 					? null
 					: dirty
 						? blocked('✕', '先保存或放弃这次改名')
@@ -6080,6 +6417,28 @@ window.__ModuleLoader__.load({
 					word('保存', '保存这个名字（回车也行）', () => { commit(draft); setTyping(false); setExpanded(false) }, true),
 				]),
 				iconRow,
+				!isCheckout || !expanded || dirty
+					? null
+					: h('div', {
+						key: 'checkout',
+						style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', gap: `${ROOM}px`, width: '100%', marginTop: `${ROOM}px` },
+					}, checkoutStatus === 'open'
+						? [
+							word(mergingBranch ? '收起' : '并回主分支', '把选中的追问轮次并回父会话（下一次起轮时注入）', () => setMergingBranch(!mergingBranch), true),
+							word('丢弃', '丢弃整条追问分支（不删会话，可重新打开）', () => { runBranch(() => props.onDiscardBranch(node)) }, DANGER),
+						]
+						: [
+							word('重新打开', '重新打开这条分支', () => { runBranch(() => props.onReopenBranch(node)) }, true),
+						]),
+				!isCheckout || !expanded || !mergingBranch || dirty
+					? null
+					: h(BranchMergePanel, {
+						key: 'branch-merge-panel',
+						node,
+						parentTitle: props.parentTitle,
+						mainBusy: props.mainBusy === true,
+						onMerge: (turns) => props.onMergeBranch(node, turns),
+					}),
 			]
 
 			// ===== 删除的确认行 =====
@@ -6619,6 +6978,407 @@ window.__ModuleLoader__.load({
 			])
 		}
 
+		// ===== pending-row.js ==========================================
+
+		/**
+		 * 并回占位行：主会话聊天记录尾部的「⏳ 待注入 · 来自分支「…」· N 个节点」。
+		 *
+		 * 数据只来自最近一次 `/outlines` 的顶层 pending `merges`（checkoutStore），
+		 * 纯前端投影：不写日志、不触发起轮、不新增状态通道。它是否真的被注入，
+		 * 只由下一次 `/outlines` 里那条 merge 是否消失决定。
+		 */
+
+		/** 追问摘要最多显示几个字（太长会把一行撑爆）。 */
+		const QUESTION_PREVIEW = 24
+
+		/**
+		 * 这一轮是不是 `owner` 指向的那个"最后一个已完成轮"。
+		 *
+		 * owner 来自宿主 `conversation.chat.turnTail`：`{turn, seq, openFile}`（0.2 宿主
+		 * TurnTailNodeView.tsx 里 `turn` 是数字轮次、`seq` 是收尾助手消息 seq）。
+		 * 优先比 turn；拿不到 turn 时退回比 `closingSeq`（foldOutline 记的收尾助手消息 seq）。
+		 * @param entry - 大纲里的一轮
+		 * @param owner - 槽位 owner
+		 * @returns 命中 true
+		 */
+		function ownsLastTurn(entry, owner) {
+			if (entry === null || typeof entry !== 'object' || owner === null || typeof owner !== 'object') return false
+			if (typeof owner.turn === 'number') return owner.turn === entry.turn
+			if (typeof owner.seq === 'number' && typeof entry.closingSeq === 'number') return owner.seq === entry.closingSeq
+			return false
+		}
+
+		/**
+		 * 当前会话在 `owner` 这一轮尾部该显示哪些 pending merge。
+		 * 三条同时成立才显示：有 target 为当前会话的 pending merge；会话空闲且最后一轮已完成；
+		 * owner 属于最后一个已完成轮。否则空数组（fail-quiet）。
+		 * @param outlines - `/outlines` 答复
+		 * @param sessionId - 当前会话 id
+		 * @param owner - 槽位 owner
+		 * @returns 命中的 pending merge 列表
+		 */
+		function pendingRowsFor(outlines, sessionId, owner) {
+			if (!outlines || typeof sessionId !== 'string') return []
+			const pending = mergesList(outlines).filter((merge) => merge.target === sessionId && (merge.consumedAt === undefined || merge.consumedAt === null))
+			if (pending.length === 0) return []
+			const sessions = Array.isArray(outlines.sessions) ? outlines.sessions : []
+			const session = sessions.find((item) => item && item.id === sessionId)
+			if (session === undefined || session.running === true) return []
+			if (session.checkout !== undefined) return []
+			const turns = Array.isArray(session.turns) ? session.turns : []
+			const last = turns[turns.length - 1]
+			if (last === undefined || last.done !== true) return []
+			if (!ownsLastTurn(last, owner)) return []
+			return pending
+		}
+
+		/**
+		 * 占位行文案。
+		 * @param merge - pending merge
+		 * @param outlines - `/outlines` 答复（用来查来源分支摘要）
+		 * @returns 一行文案
+		 */
+		function pendingText(merge, outlines) {
+			const branch = branchesList(outlines).find((item) => item.id === merge.branch)
+			const raw = branch && typeof branch.question === 'string' ? branch.question.replace(/\s+/g, ' ').trim() : ''
+			const question = raw.length > QUESTION_PREVIEW ? `${raw.slice(0, QUESTION_PREVIEW)}…` : raw || '（无摘要）'
+			const nodes = Array.isArray(merge.nodes) ? merge.nodes.length : 0
+			return `⏳ 待注入 · 来自分支「${question}」· ${nodes} 个节点`
+		}
+
+		/**
+		 * 占位行组件。多条 pending 时逐条显示；点一下展开注入文本预览。
+		 * @param props - `{outlines, merges}`
+		 */
+		function PendingRow(props) {
+			const outlines = props.outlines
+			const merges = Array.isArray(props.merges) ? props.merges : []
+			const [open, setOpen] = react.useState({})
+			if (merges.length === 0) return null
+			return h('div', {
+				'data-dsh-chat-tree-pending': '1',
+				style: { display: 'flex', flexDirection: 'column', gap: '4px', width: '100%' },
+			}, merges.map((merge) => {
+				const id = typeof merge.id === 'string' ? merge.id : 'pending'
+				const text = pendingText(merge, outlines)
+				const expanded = open[id] === true
+				return h('div', {
+					key: `pending-${id}`,
+					style: {
+						borderWidth: '1px', borderStyle: 'dashed', borderColor: C.line, borderRadius: '6px',
+						padding: '4px 8px', color: C.muted, fontSize: '11.5px', lineHeight: 1.5,
+						background: 'transparent', cursor: 'pointer',
+					},
+					...TAPPABLE,
+					onClick: (event) => {
+						if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+						setOpen((previous) => Object.assign({}, previous, { [id]: !expanded }))
+					},
+				}, [
+					h('div', {
+						key: 'line',
+						style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+					}, [
+						h('span', {
+							key: 'tag',
+							style: {
+								flex: '0 0 auto', fontSize: '10px', lineHeight: '14px', padding: '0 4px',
+								border: `1px solid ${C.line}`, borderRadius: '3px', color: C.muted,
+							},
+						}, '插件'),
+						h('span', { key: 'text', style: { flex: '1 1 auto', minWidth: 0 } }, text),
+						h('span', { key: 'hint', style: { flex: '0 0 auto', fontSize: '10.5px' } }, expanded ? '收起' : '预览'),
+					]),
+					!expanded ? null : h('div', {
+						key: 'preview',
+						style: {
+							marginTop: '4px', paddingTop: '4px', borderTop: `1px dashed ${C.line}`,
+							whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '11px', color: C.text,
+						},
+					}, typeof merge.text === 'string' && merge.text.length > 0 ? merge.text : '（没有注入文本）'),
+				])
+			}))
+		}
+
+		// ===== tail-ask.js =============================================
+
+		/**
+		 * 回答尾部的「追问」入口 + 并回占位行（同一个 turnTail 槽位条目）。
+		 *
+		 * 挂载点：`conversation.chat.turnTail`（宿主给 owner `{turn, seq, openFile}`，
+		 * inject 给 sessionId / api）。只读 checkoutStore 里最近一次 `/outlines`，不自己发请求；
+		 * 追问成功后由 api 那层 `checkoutStore.bump()` 触发重拉。
+		 */
+
+		/**
+		 * 错误码 → 给用户看的一句话。
+		 * @param error - Error 或字符串
+		 * @returns 文案
+		 */
+		function askErrorText(error) {
+			const code = String((error && error.message) || error || '')
+			const map = {
+				'checkout/parent-busy': '父会话正在跑，等它答完再追问',
+				'checkout/parent-is-branch': '追问分支里不能再开追问',
+				'checkout/parent-is-subagent': '多智能体分叉不能追问',
+				'checkout/turn-not-complete': '这一轮还没正常答完，不能从这儿追问',
+				'checkout/turn-rewound': '这一轮已被撤回，不能从这儿追问',
+				'checkout/no-answer': '这一轮没有可用的文字回答',
+				'checkout/anchor-not-found': '没找到这一轮的结束位置，刷新后再试',
+				'checkout/session-not-found': '会话不存在了，刷新页面',
+				'checkout/fork-failed': '开分支失败，稍后重试',
+				'checkout/bad-request': '追问内容不合要求（太长或为空）',
+				'checkout/overlay-write-failed': '分支记录没写进去，稍后重试',
+			}
+			if (map[code] !== undefined) return map[code]
+			return code !== '' ? `追问失败：${code}` : '追问失败'
+		}
+
+		/** 生成一次请求的幂等 id。 */
+		function newRequestId() {
+			try {
+				if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+			} catch {
+				// 没有就退回时间戳
+			}
+			return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+		}
+
+		/** 这条分支的会话现在算「运行中」还是「已回答」。 */
+		function branchState(outlines, branch) {
+			if (branch === null || typeof branch !== 'object') return '已回答'
+			if (branch.status !== undefined && branch.status !== 'open') return '已关闭'
+			const sessions = (outlines && outlines.sessions) || []
+			const session = sessions.find((item) => item && item.id === branch.id)
+			if (session === undefined) return '运行中'
+			if (session.running === true) return '运行中'
+			const turns = Array.isArray(session.turns) ? session.turns : []
+			const last = turns[turns.length - 1]
+			return last !== undefined && last.done === true ? '已回答' : '运行中'
+		}
+
+		/**
+		 * 尾部条目组件（占位行 + 追问入口）。
+		 * @param props - `{sessionId, api, turn, seq, openFile}`
+		 */
+		function AskTail(props) {
+			const snapshot = useCheckout()
+			const [open, setOpen] = react.useState(false)
+			const [draft, setDraft] = react.useState('')
+			const [busy, setBusy] = react.useState(false)
+			const [error, setError] = react.useState(null)
+			const [requestId, setRequestId] = react.useState(null)
+			const [listOpen, setListOpen] = react.useState(false)
+
+			const outlines = snapshot.outlines
+			const sessionId = props.sessionId
+			const sessions = (outlines && outlines.sessions) || []
+			const session = sessions.find((item) => item && item.id === sessionId)
+			const branchList = branchesList(outlines)
+			const isBranch = (session !== undefined && session.checkout !== undefined) || branchList.some((branch) => branch.id === sessionId)
+			const hidden = !outlines || session === undefined || isBranch || isSubagentFork(session)
+			const pending = hidden ? [] : pendingRowsFor(outlines, sessionId, props)
+			const turn = props.turn
+			const related = hidden || typeof turn !== 'number'
+				? []
+				: branchList.filter((branch) => branch.parent === sessionId && branch.cutTurn === turn)
+
+			// 输入框收起 / 换到别的轮次时，把错误和未用的 requestId 清掉
+			react.useEffect(() => {
+				setOpen(false)
+				setError(null)
+				setRequestId(null)
+				setBusy(false)
+				setListOpen(false)
+			}, [props.turn, sessionId])
+
+			if (hidden && pending.length === 0) return null
+
+			const submit = async () => {
+				const question = draft.trim()
+				if (question === '' || busy) return
+				const rid = requestId || newRequestId()
+				setRequestId(rid)
+				setBusy(true)
+				setError(null)
+				const api = props.api || {}
+				if (typeof api.checkout !== 'function') {
+					setBusy(false)
+					setError('追问接口不可用')
+					return
+				}
+				try {
+					await api.checkout({ sessionId, anchorSeq: props.seq, question, requestId: rid })
+					setBusy(false)
+					setDraft('')
+					setOpen(false)
+					setRequestId(null)
+				} catch (failure) {
+					// 失败保留输入和 requestId：点「重试」用的是同一个 id，宿主那边幂等
+					await Promise.resolve()
+					setBusy(false)
+					setError(askErrorText(failure))
+				}
+			}
+
+			const cancel = () => {
+				setOpen(false)
+				setError(null)
+				setRequestId(null)
+				setDraft('')
+			}
+
+			const askPart = hidden || typeof turn !== 'number'
+				? null
+				: h('div', {
+					key: 'ask',
+					'data-dsh-chat-tree-ask': '1',
+					style: { display: 'flex', flexDirection: 'column', gap: '4px', width: '100%', marginTop: '4px' },
+				}, [
+					h('div', {
+						key: 'row',
+						style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+					}, [
+						related.length === 0
+							? (open
+								? null
+								: h('span', {
+									key: 'askbtn',
+									role: 'button',
+									style: Object.assign({
+										flex: '0 0 auto', cursor: 'pointer', fontSize: '11px', lineHeight: '18px',
+										padding: '0 7px', borderRadius: '4px', border: `1px solid ${C.line}`, color: C.muted,
+									}, TAPPABLE),
+									onClick: (event) => { event.stopPropagation(); setOpen(true) },
+								}, '追问'))
+							: h('span', {
+								key: 'badges',
+								role: 'button',
+								style: Object.assign({
+									flex: '0 0 auto', cursor: 'pointer', fontSize: '11px', lineHeight: '18px',
+									padding: '0 7px', borderRadius: '4px', border: `1px solid ${C.line}`, color: C.accent,
+								}, TAPPABLE),
+								onClick: (event) => {
+									event.stopPropagation()
+									if (related.length === 1) {
+										const api = props.api || {}
+										if (typeof api.open === 'function') api.open(related[0].id)
+										return
+									}
+									setListOpen(!listOpen)
+								},
+							}, related.length === 1
+								? `分支 · ${branchState(outlines, related[0])}`
+								: `${related.length} 条追问`),
+						open
+							? h('span', {
+								key: 'cancel',
+								role: 'button',
+								style: Object.assign({ flex: '0 0 auto', cursor: 'pointer', fontSize: '11px', color: C.muted }, TAPPABLE),
+								onClick: (event) => { event.stopPropagation(); cancel() },
+							}, '取消')
+							: null,
+						open ? null : h('span', {
+							key: 'hint',
+							style: { flex: '0 0 auto', fontSize: '10.5px', color: C.muted },
+						}, '从这条回答另开一条分支继续问，不动当前对话'),
+					]),
+					open
+						? h('div', {
+							key: 'editor',
+							style: { display: 'flex', flexDirection: 'column', gap: '4px', width: '100%' },
+						}, [
+							h('textarea', {
+								key: 'input',
+								'data-dsh-chat-tree-ask-input': '1',
+								value: draft,
+								rows: 2,
+								placeholder: '想问的追问…（Enter 提交，Shift+Enter 换行，Esc 取消）',
+								style: {
+									width: '100%', boxSizing: 'border-box', resize: 'vertical', minHeight: '38px',
+									fontSize: '12px', lineHeight: 1.5, padding: '4px 6px', borderRadius: '5px',
+									border: `1px solid ${C.line}`, background: C.card, color: C.text,
+									fontFamily: 'inherit',
+								},
+								onChange: (event) => {
+									setDraft(String((event && event.target && event.target.value) || ''))
+									setRequestId(null)
+								},
+								onKeyDown: (event) => {
+									if (event === null || event === undefined) return
+									if (event.isComposing === true || event.keyCode === 229) return
+									if (event.key === 'Escape') {
+										if (typeof event.preventDefault === 'function') event.preventDefault()
+										cancel()
+										return
+									}
+									if (event.key === 'Enter' && event.shiftKey !== true) {
+										if (typeof event.preventDefault === 'function') event.preventDefault()
+										submit()
+									}
+								},
+							}),
+							h('div', {
+								key: 'actions',
+								style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+							}, [
+								h('span', {
+									key: 'send',
+									role: 'button',
+									style: Object.assign({
+										flex: '0 0 auto', cursor: busy ? 'default' : 'pointer', fontSize: '11.5px', lineHeight: '20px',
+										padding: '0 9px', borderRadius: '4px', border: `1px solid ${C.accent}`,
+										color: busy ? C.muted : C.accent, opacity: busy ? 0.5 : 1,
+									}, TAPPABLE),
+									onClick: (event) => { event.stopPropagation(); if (!busy) submit() },
+								}, busy ? '追问中…' : (requestId ? '重试' : '发送追问')),
+								error === null
+									? null
+									: h('span', {
+										key: 'err',
+										style: { flex: '1 1 auto', minWidth: 0, fontSize: '11px', color: C.muted },
+									}, error),
+							]),
+						])
+						: error === null
+							? null
+							: h('span', {
+								key: 'err-closed',
+								style: { flex: '1 1 auto', fontSize: '11px', color: C.muted },
+							}, error),
+					related.length <= 1 || !listOpen
+						? null
+						: h('div', {
+							key: 'list',
+							style: {
+								display: 'flex', flexDirection: 'column', gap: '2px', padding: '4px 6px',
+								border: `1px dashed ${C.line}`, borderRadius: '5px',
+							},
+						}, related.map((branch) => h('div', {
+							key: `branch-${branch.id}`,
+							role: 'button',
+							style: Object.assign({
+								cursor: 'pointer', fontSize: '11px', color: C.muted, padding: '1px 0',
+								overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+							}, TAPPABLE),
+							onClick: (event) => {
+								event.stopPropagation()
+								const api = props.api || {}
+								if (typeof api.open === 'function') api.open(branch.id)
+							},
+						}, `「${typeof branch.question === 'string' ? branch.question.slice(0, 20) : '追问'}」· ${branchState(outlines, branch)}`))),
+				])
+
+			const body = []
+			if (pending.length > 0) body.push(h(PendingRow, { key: 'pending', outlines, merges: pending }))
+			if (askPart !== null) body.push(askPart)
+			if (body.length === 0) return null
+			return h('div', {
+				'data-dsh-chat-tree-tail': '1',
+				style: { display: 'flex', flexDirection: 'column', gap: '4px', width: '100%', marginTop: '4px' },
+			}, body)
+		}
+
 		// ===== rail.js =================================================
 
 		/**
@@ -6654,9 +7414,9 @@ window.__ModuleLoader__.load({
 			// 点击跳转钉住的那一轮只在本会话里有意义：换了会话就解钉。
 			// （jump 自己也会换会话：它是 open 之后隔了 loadThrough + 60ms 才钉，这条效果早就跑完了，不会把它解掉。）
 			react.useEffect(() => unpinActiveTurn(), [current])
-			const [nonce, setNonce] = react.useState(0)
 			const [echo, setEcho] = react.useState(undefined)
-			const outlines = useOutlines(cwd, listState, nonce)
+			// 共享刷新信号（checkoutStore.bump）：树和尾部条目走同一次重拉
+			const outlines = useOutlines(cwd, listState, 0)
 			// 服务端答复一到就让位给它；回显只用来填补这一两百毫秒
 			react.useEffect(() => setEcho(undefined), [outlines])
 			/**
@@ -6667,7 +7427,7 @@ window.__ModuleLoader__.load({
 			const reshape = (patch) =>
 				api.reshape(patch).then((next) => {
 					if (next !== undefined) setEcho(next)
-					setNonce((value) => value + 1)
+					checkoutStore.bump()
 				})
 
 			const [hover, setHover] = react.useState(null)
@@ -6842,6 +7602,15 @@ window.__ModuleLoader__.load({
 			//    目录的（useOutlines 拉取期间保留旧数据，图才不闪空）——那份里当然找不到当前会话，
 			//    不能拿它当"当前会话没有轮次"，更不能拿它建图。
 			const fresh = outlines !== undefined && outlines.cwd === cwd
+			// 子代理分叉的可见性：它自己不在侧栏可见集里，但父链上能到一个可见会话时要画出来（只读）。
+			// 带防环 guard，手改坏的 parentId 不会在这里转圈。
+			if (fresh && Array.isArray(outlines.sessions)) {
+				const sessionById = indexOf(outlines.sessions)
+				for (const session of outlines.sessions) {
+					if (session === null || typeof session !== 'object' || visible.has(session.id)) continue
+					if (isSubagentFork(session) && reachesVisibleAncestor(session, visible, sessionById)) visible.add(session.id)
+				}
+			}
 			const picked = fresh ? conversationOf(visibleTree(outlines.sessions || [], visible), current, shape.groupOf) : []
 
 			// ⚠️ 新分支会先出现在会话列表里、后出现在 /outlines 里（拉取有 120ms 防抖），
@@ -7108,6 +7877,8 @@ window.__ModuleLoader__.load({
 				const drawn = size * fitOf(node, size)
 				parts.push(h('span', {
 					key: `d${node.key}`,
+					// 多智能体分叉只读：悬停文案说清楚为什么点开没有改结构按钮
+					...(node.branchKind === 'subagent' ? { title: '多智能体分叉（只读）' } : {}),
 					style: Object.assign(
 						{ position: 'absolute', left: `${x - drawn / 2}px`, top: `${y - drawn / 2}px`, cursor: 'pointer' },
 						TAPPABLE,
@@ -7134,6 +7905,13 @@ window.__ModuleLoader__.load({
 			const all = visibleTree((outlines && outlines.sessions) || [], visible)
 			const targets = mergeTargets(all, current, shape.groupOf)
 			const here = treeOfSession(all, shape.groupOf, current)
+			// 悬停的追问分支记录（找它的父会话，给并回面板明示目标）
+			const hoverBranch = hover === null || hover.node.session === undefined
+				? undefined
+				: branchesList(outlines).find((branch) => branch.id === hover.node.session.id)
+			const hoverBranchParent = hoverBranch === undefined
+				? undefined
+				: (outlines.sessions || []).find((session) => session.id === hoverBranch.parent)
 
 			// 鼠标能落在哪些点上 —— 交给容器的 mousemove 做命中测试（见下面 hover intent）。
 			const seats = graph.nodes
@@ -7194,6 +7972,12 @@ window.__ModuleLoader__.load({
 						// 合并：只要知道是哪两棵树就够了，不用指定接到哪个节点。
 						// `group` 记在**被合并那棵树的树根会话**上，host 会顺带把指着它的人一起改指过来。
 						onMerge: (target) => reshape(target.joined ? shapeOps.unmerge(target.root) : shapeOps.merge(target.root, here)),
+						// 追问分支：并回 / 丢弃 / 重新打开；以及父会话标题与忙碌态（并回目标恒为父会话）
+						parentTitle: hoverBranchParent ? hoverBranchParent.title || '未命名对话' : '主会话',
+						mainBusy: hoverBranchParent ? hoverBranchParent.running === true : false,
+						onMergeBranch: (node, turns) => api.mergeBranch({ branchId: node.session.id, nodes: turns, revision: (outlines && outlines.revision) || 0 }),
+						onDiscardBranch: (node) => api.discardBranch({ branchId: node.session.id, revision: (outlines && outlines.revision) || 0 }),
+						onReopenBranch: (node) => api.reopenBranch({ branchId: node.session.id, revision: (outlines && outlines.revision) || 0 }),
 						// 接回去：撤销一次分离。剪点本身就是被剪的那个节点，原样发回去即可。
 						onJoin: (node) => reshape(shapeOps.heal(node.key)),
 						onDetach: (node) => {
@@ -7214,7 +7998,7 @@ window.__ModuleLoader__.load({
 							await api.archive(plan.sessions, { stopActivity: plan.running === true })
 							clearTimeout(closeTimer.current)
 							setHover(null)
-							setNonce((value) => value + 1)
+							checkoutStore.bump()
 							return undefined
 						},
 						// 卡片贴着那个点放，不贴整棵树的左边 —— 岔路一多，主干那列的卡片会被甩出去老远
@@ -7320,7 +8104,7 @@ window.__ModuleLoader__.load({
 
 		const __pure = {
 			// 选树、归组、节点上能做什么
-			visibleTree, conversationOf, treeOf, treeOfSession, indexOf, keyOf, ROOT_KEY, rootKeyOf, isRootKey, shapeOps,
+			visibleTree, conversationOf, treeOf, treeOfSession, indexOf, keyOf, ROOT_KEY, rootKeyOf, isRootKey, shapeOps, reachesVisibleAncestor,
 			// 两代宿主的会话列表差异：当前会话在哪、跑完未读在哪
 			currentOf, withStatus,
 			cutPointOf, cutSet, branchAction, forkBlockedWhy, forkCutSeq, isBranchHead, mergeTargets, blockedWhy, jumpTarget, isFocusedNode, workspaceOf,
@@ -7328,6 +8112,8 @@ window.__ModuleLoader__.load({
 			deletePlan, deleteBlockedWhy, escapeFrom,
 			// 图
 			buildGraph, elide, fisheye, FADE, anchorNode,
+			// 追问分支：分叉种类、共享刷新 store、占位行 / 尾部入口
+			branchKindOf, isSubagentFork, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText,
 			// 左侧会话列表怎么折：算座位的纯函数，以及往宿主行上贴记号的那半（测试用假 DOM 喂它）
 			foldHeads, foldRows, nextOpen, readOpenTrees, writeOpenTrees, OPEN_KEY,
 			applyFold, clearFold, foldReport, sessionIdOf, unitOf, FOLD_ATTR, FOLD_BUTTON,
@@ -7370,7 +8156,7 @@ window.__ModuleLoader__.load({
 			BAND, BANDS, bandText, bandWidth, installBand,
 			VISIBLE, isMode, visibleRange, stepsAway, layersAway,
 			// 组件：离线测试用 react-lite 挂起来测交互（tests/test-card.mjs 是例子）
-			Detail, NameField, FavIconRow, HexField, MergeList, SettingsCard, Rail,
+			Detail, BranchMergePanel, checkoutErrorText, NameField, FavIconRow, HexField, MergeList, SettingsCard, Rail,
 		}
 
 		// ===== apply.js ================================================
@@ -7406,6 +8192,12 @@ window.__ModuleLoader__.load({
 		 * 插件体。
 		 * @param ctx - 浏览器根 context
 		 */
+		// 追问分支写操作成功后统一 bump 共享刷新信号（失败不 bump，错误原样抛给调用方）
+		const bumped = (reply) => {
+			checkoutStore.bump()
+			return reply
+		}
+
 		function apply(ctx) {
 			// ===== 两代宿主在浏览器半的三处分岔（DESIGN.md「宿主 0.2：浏览器半的三处搬家」）=====
 			//
@@ -7546,6 +8338,17 @@ window.__ModuleLoader__.load({
 				 * @returns 打完补丁的完整形状；失败是 undefined（调用方据此决定要不要回显）
 				 */
 				reshape: (patch) => attempt('改树形失败', () => postJson('/shape', patch)),
+
+				/**
+				 * 追问分支的写接口。成功即 checkoutStore.bump()（共享刷新信号）——
+				 * 并回 / 丢弃 / 重新打开不改会话列表，不 bump 的话 /outlines 不会重拉。
+				 * 失败原样抛给调用方（界面要在原地显示错误码），不吞。
+				 */
+				checkout: (body) => postJson('/checkout', body).then(bumped),
+				resend: (body) => postJson('/checkout/resend', body).then(bumped),
+				mergeBranch: (body) => postJson('/branch/merge', body).then(bumped),
+				discardBranch: (body) => postJson('/branch/discard', body).then(bumped),
+				reopenBranch: (body) => postJson('/branch/reopen', body).then(bumped),
 			}
 
 			api.settings = settingsStore(ctx)
@@ -7569,6 +8372,15 @@ window.__ModuleLoader__.load({
 						ctx.slots.register({ name: 'shell.overlay', id: 'dsh-chat-tree', order: 90, inject: () => ({ api }) }, Rail),
 					),
 				'dsh-chat-tree: rail',
+			)
+
+			// 回答尾部：追问入口 + 并回占位行（同一个 turnTail 槽位条目）。
+			ctx.effect(
+				() =>
+					ctx.slots.inject('conversation.chat.turnTail', () =>
+						ctx.slots.register({ name: 'conversation.chat.turnTail', id: 'dsh-chat-tree/ask', inject: (sessionId) => ({ sessionId, api }) }, AskTail),
+					),
+				'dsh-chat-tree: ask',
 			)
 
 			// 设置卡片。两代宿主挂的地方不同（DESIGN.md「设置：两代宿主」）：

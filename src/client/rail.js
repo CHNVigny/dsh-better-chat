@@ -5,7 +5,7 @@ import { h, portal, react } from './runtime.js'
 import { BAND, C, SCALE, Z } from './const.js'
 import { warn } from './net.js'
 import { readFavColors, readFavIcons, readFavorites, readLabels, writeFavColor, writeFavIcon, writeFavorite, writeLabel } from './labels.js'
-import { branchAction, conversationOf, currentOf, cutPointOf, cutSet, escapeFrom, forkBlockedWhy, forkCutSeq, isFocusedNode, isRootKey, jumpTarget, mergeTargets, shapeOps, treeOfSession, visibleTree, withStatus, workspaceOf } from './tree.js'
+import { branchAction, conversationOf, currentOf, cutPointOf, cutSet, escapeFrom, forkBlockedWhy, forkCutSeq, indexOf, isFocusedNode, isRootKey, jumpTarget, mergeTargets, reachesVisibleAncestor, shapeOps, treeOfSession, visibleTree, withStatus, workspaceOf } from './tree.js'
 import { buildGraph } from './graph.js'
 import { installDiagnostics } from './diagnose.js'
 import { anchorNode, elide, fisheye } from './elide.js'
@@ -17,6 +17,8 @@ import { foldReport, useSidebarFold } from './sidebar.js'
 import { TAPPABLE, overRail, tapNext, useHover } from './pointer.js'
 import { themeFrom, visibleRange } from './settings-model.js'
 import { Detail } from './ui-detail.js'
+import { checkoutStore, branchesList } from './checkout-store.js'
+import { isSubagentFork } from './fork-kind.js'
 
 /** 树本体。 */
 export function Rail(props) {
@@ -47,9 +49,9 @@ export function Rail(props) {
 	// 点击跳转钉住的那一轮只在本会话里有意义：换了会话就解钉。
 	// （jump 自己也会换会话：它是 open 之后隔了 loadThrough + 60ms 才钉，这条效果早就跑完了，不会把它解掉。）
 	react.useEffect(() => unpinActiveTurn(), [current])
-	const [nonce, setNonce] = react.useState(0)
 	const [echo, setEcho] = react.useState(undefined)
-	const outlines = useOutlines(cwd, listState, nonce)
+	// 共享刷新信号（checkoutStore.bump）：树和尾部条目走同一次重拉
+	const outlines = useOutlines(cwd, listState, 0)
 	// 服务端答复一到就让位给它；回显只用来填补这一两百毫秒
 	react.useEffect(() => setEcho(undefined), [outlines])
 	/**
@@ -60,7 +62,7 @@ export function Rail(props) {
 	const reshape = (patch) =>
 		api.reshape(patch).then((next) => {
 			if (next !== undefined) setEcho(next)
-			setNonce((value) => value + 1)
+			checkoutStore.bump()
 		})
 
 	const [hover, setHover] = react.useState(null)
@@ -235,6 +237,15 @@ export function Rail(props) {
 	//    目录的（useOutlines 拉取期间保留旧数据，图才不闪空）——那份里当然找不到当前会话，
 	//    不能拿它当"当前会话没有轮次"，更不能拿它建图。
 	const fresh = outlines !== undefined && outlines.cwd === cwd
+	// 子代理分叉的可见性：它自己不在侧栏可见集里，但父链上能到一个可见会话时要画出来（只读）。
+	// 带防环 guard，手改坏的 parentId 不会在这里转圈。
+	if (fresh && Array.isArray(outlines.sessions)) {
+		const sessionById = indexOf(outlines.sessions)
+		for (const session of outlines.sessions) {
+			if (session === null || typeof session !== 'object' || visible.has(session.id)) continue
+			if (isSubagentFork(session) && reachesVisibleAncestor(session, visible, sessionById)) visible.add(session.id)
+		}
+	}
 	const picked = fresh ? conversationOf(visibleTree(outlines.sessions || [], visible), current, shape.groupOf) : []
 
 	// ⚠️ 新分支会先出现在会话列表里、后出现在 /outlines 里（拉取有 120ms 防抖），
@@ -501,6 +512,8 @@ export function Rail(props) {
 		const drawn = size * fitOf(node, size)
 		parts.push(h('span', {
 			key: `d${node.key}`,
+			// 多智能体分叉只读：悬停文案说清楚为什么点开没有改结构按钮
+			...(node.branchKind === 'subagent' ? { title: '多智能体分叉（只读）' } : {}),
 			style: Object.assign(
 				{ position: 'absolute', left: `${x - drawn / 2}px`, top: `${y - drawn / 2}px`, cursor: 'pointer' },
 				TAPPABLE,
@@ -527,6 +540,13 @@ export function Rail(props) {
 	const all = visibleTree((outlines && outlines.sessions) || [], visible)
 	const targets = mergeTargets(all, current, shape.groupOf)
 	const here = treeOfSession(all, shape.groupOf, current)
+	// 悬停的追问分支记录（找它的父会话，给并回面板明示目标）
+	const hoverBranch = hover === null || hover.node.session === undefined
+		? undefined
+		: branchesList(outlines).find((branch) => branch.id === hover.node.session.id)
+	const hoverBranchParent = hoverBranch === undefined
+		? undefined
+		: (outlines.sessions || []).find((session) => session.id === hoverBranch.parent)
 
 	// 鼠标能落在哪些点上 —— 交给容器的 mousemove 做命中测试（见下面 hover intent）。
 	const seats = graph.nodes
@@ -587,6 +607,12 @@ export function Rail(props) {
 				// 合并：只要知道是哪两棵树就够了，不用指定接到哪个节点。
 				// `group` 记在**被合并那棵树的树根会话**上，host 会顺带把指着它的人一起改指过来。
 				onMerge: (target) => reshape(target.joined ? shapeOps.unmerge(target.root) : shapeOps.merge(target.root, here)),
+				// 追问分支：并回 / 丢弃 / 重新打开；以及父会话标题与忙碌态（并回目标恒为父会话）
+				parentTitle: hoverBranchParent ? hoverBranchParent.title || '未命名对话' : '主会话',
+				mainBusy: hoverBranchParent ? hoverBranchParent.running === true : false,
+				onMergeBranch: (node, turns) => api.mergeBranch({ branchId: node.session.id, nodes: turns, revision: (outlines && outlines.revision) || 0 }),
+				onDiscardBranch: (node) => api.discardBranch({ branchId: node.session.id, revision: (outlines && outlines.revision) || 0 }),
+				onReopenBranch: (node) => api.reopenBranch({ branchId: node.session.id, revision: (outlines && outlines.revision) || 0 }),
 				// 接回去：撤销一次分离。剪点本身就是被剪的那个节点，原样发回去即可。
 				onJoin: (node) => reshape(shapeOps.heal(node.key)),
 				onDetach: (node) => {
@@ -607,7 +633,7 @@ export function Rail(props) {
 					await api.archive(plan.sessions, { stopActivity: plan.running === true })
 					clearTimeout(closeTimer.current)
 					setHover(null)
-					setNonce((value) => value + 1)
+					checkoutStore.bump()
 					return undefined
 				},
 				// 卡片贴着那个点放，不贴整棵树的左边 —— 岔路一多，主干那列的卡片会被甩出去老远

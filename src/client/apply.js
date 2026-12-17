@@ -8,6 +8,8 @@ import { SETTINGS_NS } from './const.js'
 import { warn, postJson } from './net.js'
 import { pinActiveTurn } from './hooks.js'
 import { settingsStore } from './settings-model.js'
+import { checkoutStore } from './checkout-store.js'
+import { AskTail } from './tail-ask.js'
 import { SettingsCard } from './ui-settings.js'
 import { Rail } from './rail.js'
 
@@ -35,6 +37,12 @@ async function attempt(what, run) {
  * 插件体。
  * @param ctx - 浏览器根 context
  */
+// 追问分支写操作成功后统一 bump 共享刷新信号（失败不 bump，错误原样抛给调用方）
+const bumped = (reply) => {
+	checkoutStore.bump()
+	return reply
+}
+
 export function apply(ctx) {
 	// ===== 两代宿主在浏览器半的三处分岔（DESIGN.md「宿主 0.2：浏览器半的三处搬家」）=====
 	//
@@ -175,6 +183,17 @@ export function apply(ctx) {
 		 * @returns 打完补丁的完整形状；失败是 undefined（调用方据此决定要不要回显）
 		 */
 		reshape: (patch) => attempt('改树形失败', () => postJson('/shape', patch)),
+
+		/**
+		 * 追问分支的写接口。成功即 checkoutStore.bump()（共享刷新信号）——
+		 * 并回 / 丢弃 / 重新打开不改会话列表，不 bump 的话 /outlines 不会重拉。
+		 * 失败原样抛给调用方（界面要在原地显示错误码），不吞。
+		 */
+		checkout: (body) => postJson('/checkout', body).then(bumped),
+		resend: (body) => postJson('/checkout/resend', body).then(bumped),
+		mergeBranch: (body) => postJson('/branch/merge', body).then(bumped),
+		discardBranch: (body) => postJson('/branch/discard', body).then(bumped),
+		reopenBranch: (body) => postJson('/branch/reopen', body).then(bumped),
 	}
 
 	api.settings = settingsStore(ctx)
@@ -198,6 +217,15 @@ export function apply(ctx) {
 				ctx.slots.register({ name: 'shell.overlay', id: 'dsh-chat-tree', order: 90, inject: () => ({ api }) }, Rail),
 			),
 		'dsh-chat-tree: rail',
+	)
+
+	// 回答尾部：追问入口 + 并回占位行（同一个 turnTail 槽位条目）。
+	ctx.effect(
+		() =>
+			ctx.slots.inject('conversation.chat.turnTail', () =>
+				ctx.slots.register({ name: 'conversation.chat.turnTail', id: 'dsh-chat-tree/ask', inject: (sessionId) => ({ sessionId, api }) }, AskTail),
+			),
+		'dsh-chat-tree: ask',
 	)
 
 	// 设置卡片。两代宿主挂的地方不同（DESIGN.md「设置：两代宿主」）：

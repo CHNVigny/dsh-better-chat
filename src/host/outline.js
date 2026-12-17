@@ -137,6 +137,15 @@ export function foldOutline(events) {
 				// resume 留下的是 `{}`，**只有 fork 留下的带 `inherited: true`**
 				if (data.inherited === true) seedSeq = event.seq
 				break
+			case 'assistant/message':
+				// 这一轮收尾的助手消息 seq：前端尾部槽位的 owner.seq 就是它（TurnTailNodeView），
+				// 占位行拿不到数字 owner.turn 时靠它认「最后一轮」。
+				if (current !== undefined && textOf(data) !== '') {
+					current.closingSeq = event.seq
+					// 结论预览（并回面板列轮次时显示），只留一小段
+					current.answer = textOf(data).replace(/\s+/g, ' ').trim().slice(0, PREVIEW_MAX)
+				}
+				break
 			case 'user/message':
 				// 只认每轮第一条真人消息
 				if (current !== undefined && current.prompt === '' && isHumanPrompt(data)) {

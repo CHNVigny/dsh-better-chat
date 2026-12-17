@@ -20,6 +20,37 @@
 export const ROOT_KEY = 'root'
 
 /**
+ * 沿父链往上走，能不能碰到一个在 `visible` 里的会话。
+ *
+ * 子代理分叉默认不在可见集里（它们不在侧栏列表里），但如果它的祖先会话可见，
+ * 整条子代理支线也要画出来（只读）。带防环 guard：手改坏的 shape / 循环 parentId
+ * 不能把建图或可见性判断挂死。
+ * @param session - 待检查的会话记录
+ * @param visible - 可见会话 id 集合
+ * @param byId - 会话 id → 会话记录
+ * @returns 自己或祖先在 visible 里就是 true
+ */
+export function reachesVisibleAncestor(session, visible, byId) {
+	if (session === null || typeof session !== 'object' || !(visible instanceof Set)) return false
+	const lookup = (id) => {
+		if (byId instanceof Map) return byId.get(id)
+		if (byId !== null && typeof byId === 'object') return byId[id]
+		return undefined
+	}
+	const seen = new Set()
+	let at = session
+	while (at !== null && at !== undefined && typeof at === 'object') {
+		const id = at.id
+		if (typeof id !== 'string' || seen.has(id)) return false
+		seen.add(id)
+		if (visible.has(id)) return true
+		if (typeof at.parentId !== 'string') return false
+		at = lookup(at.parentId)
+	}
+	return false
+}
+
+/**
  * 某棵树的树根空节点 key。
  * @param sessionId - 这棵树的树根会话 id（合并过的树用被并进去那棵的，即 `treeOf` 给的编号）
  * @returns `root:<sessionId>`

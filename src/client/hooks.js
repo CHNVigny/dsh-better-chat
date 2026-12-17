@@ -7,6 +7,7 @@ import { react } from './runtime.js'
 import { Z } from './const.js'
 import { getJson, warn } from './net.js'
 import { adoptLabels } from './labels.js'
+import { checkoutStore } from './checkout-store.js'
 
 /**
  * 藏掉宿主自带的轮次导轨（否则两条叠一起谁也看不清）。
@@ -465,7 +466,28 @@ export function useObservable(observable) {
 export function useOutlines(cwd, listState, nonce) {
 	const [data, setData] = react.useState(undefined)
 	const [again, setAgain] = react.useState(0)
+	// 共享刷新信号（checkoutStore.bump）：并回 / 丢弃 / 重新打开不改会话列表，stamp 不变，
+	// 只有这里订阅了 nonce 才能在写操作成功后重拉。
+	const [shared, setShared] = react.useState(() => checkoutStore.getNonce())
+	react.useEffect(() => checkoutStore.subscribe(() => setShared(checkoutStore.getNonce())), [])
 	const stamp = listStamp(listState)
+	// 有会话从 running 变回 idle：让尾部条目重拉一次，把已经消费的 pending merge 换掉。
+	const runningIds = () => {
+		const ids = []
+		for (const id of (listState && listState.ids) || []) {
+			const item = listState.byId && listState.byId[id]
+			if (item && item.running === true) ids.push(id)
+		}
+		return ids
+	}
+	const runningSeen = react.useRef(new Set(runningIds()))
+	react.useEffect(() => {
+		const next = new Set(runningIds())
+		let settled = false
+		for (const id of runningSeen.current) if (!next.has(id)) settled = true
+		runningSeen.current = next
+		if (settled) checkoutStore.bump()
+	}, [stamp])
 	// 有会话从"在跑"变成"跑完"：跑完那一刻列表先变、日志后落盘，紧跟着的那次重拉可能
 	// 还读到旧 revision；隔一会儿再拉一次兜底（settleDelay 的说明）。
 	const runningNow = runningCount(listState)
@@ -487,20 +509,25 @@ export function useOutlines(cwd, listState, nonce) {
 					adoptLabels(body && body.labels) // 标注以宿主为准，本地只是缓存
 					// 盖上"这是哪个目录的"：拉取期间保留旧数据，Rail 靠这个字段分清手里那份是不是当前目录的
 					// （切目录后、新数据到之前拿旧目录的树顶着，就是"另一组对话了树还是原来的"）。
-					setData(tagOutlines(body, cwd))
+					const tagged = tagOutlines(body, cwd)
+					// 尾部条目（占位行 / 追问入口）读的是这里发布出去的大纲，不自己发请求。
+					checkoutStore.publish(tagged, cwd)
+					setData(tagged)
 				})
 				.catch((error) => {
 					warn('拉大纲失败，树停在上一帧', error)
+					const message = String((error && error.message) || error)
+					checkoutStore.setError(message)
 					// 拉不到也要让界面知道为什么：以前这里静悄悄，整条树直接消失。
 					// 出错那份也盖上目录：旧目录的数据带着新目录的错，Rail 才知道该报错而不是顶旧树。
-					if (alive) setData((previous) => tagOutlines(Object.assign({}, previous || { sessions: [] }, { error: String((error && error.message) || error) }), cwd))
+					if (alive) setData((previous) => tagOutlines(Object.assign({}, previous || { sessions: [] }, { error: message }), cwd))
 				})
 		}, 120)
 		return () => {
 			alive = false
 			clearTimeout(timer)
 		}
-	}, [cwd, stamp, nonce, again])
+	}, [cwd, stamp, nonce, shared, again])
 
 	// host 说"这条会话正在跑，这次没敢读它的撤回记录"（读旁车会打断那一轮，见 src/host/rewind.js）。
 	// 撤回不写 dsh 日志，会话列表一点动静都没有，**不自己回来拉就永远等不到**：
@@ -748,4 +775,14 @@ export function nextReadBoundary(readAt, now) {
 		}
 	}
 	return soonest
+}
+
+/**
+ * 订阅 checkoutStore 里的最新 `/outlines` 快照（尾部条目用）。
+ * @returns `{outlines, cwd, error, nonce, version}`
+ */
+export function useCheckout() {
+	const [snapshot, setSnapshot] = react.useState(() => checkoutStore.getSnapshot())
+	react.useEffect(() => checkoutStore.subscribe(() => setSnapshot(checkoutStore.getSnapshot())), [])
+	return snapshot
 }
