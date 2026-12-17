@@ -56,16 +56,16 @@ T5 起是框架搭建时顺手发现、以及 AGENTS.md §5 里原来的 P1。
 
 ### 追问 checkout + 并回 / 丢弃（任务书 T1–T8，2026-12-18）
 
-编号用 **B1–B8**（branching），对应设计稿 §10 / `FLASH-TASK.md` 的 T1–T8（与下面旧卡 T5–T8 同号不同事）。设计见 `DESIGN.md` 3.5；隔离验收（T8）因会话文件策略无法写 `/home/ubuntu/sidechat-iso`，留待隔离实例补跑。
+编号用 **B1–B8**（branching），对应设计稿 §10 / `FLASH-TASK.md` 的 T1–T8（与下面旧卡 T5–T8 同号不同事）。设计见 `DESIGN.md` 3.5；隔离验收 T8 因会话文件策略无法写 `/home/ubuntu/sidechat-iso`，改在仓库内 `.iso`（独立 `DSH_HOME`、端口 3199）做；浏览器/Claude 缺条件项在 `.iso/ACCEPTANCE.md` 如实标未实测。
 
 #### ✅ B1（T1） 账本 `branches.json`：容错、原子写、串行写、revision、幂等、GC、pending 选取
-`src/host/checkout.js`（新）：`createCheckout({logger, now, newId})` → `addBranch/branchOf/byRequestId/patchBranch/markConsumed/removeMerge/reopenBranch/read/reload/…`；`revision` 每次写 +1，整个读-改-写挂在进程内 promise 链上；`version !== 1` / 坏字段容错当空且 warn、**不覆写**；`GC_AFTER_MS = 30 天`。单测 `test-checkout.mjs`。坑：`branches.json` 由 `DSH_HOME` 决定路径，测试要各自 `mkdtemp` 隔离。
+`src/host/checkout.js`（新）：`createCheckout({logger, now, newId})` → `read/getBranch/parentOf/isCheckoutBranch/branchByRequestId/addBranch/updateBranch/addMerge/pendingMergesFor/getMerge/removePendingMerge/markConsumed/gc`；`revision` 每次写 +1，整个读-改-写挂在进程内 promise 链上；`version !== 1` / 坏字段容错当空且 warn、**不覆写**；`GC_AFTER_MS = 30 天`（`gc` 已实现但尚无生产调用点）。单测 `test-checkout.mjs`。坑：`branches.json` 由 `DSH_HOME` 决定路径，测试要各自 `mkdtemp` 隔离。
 
 #### ✅ B2（T2） 血缘兜底 + 字段透出 + host 门禁 helper
 `src/host/fork-kind.js`（新）：`isSubagentFork(header)` = `origin === 'subagent' || (delegationDepth ?? 0) > 0`，并带 checkout overlay 判定；`collect.js` 的 `lineage.set` 改成 `header.parentSession ?? checkout?.parentOf(id)`，没有父不写 `undefined`，记录新增 `origin/delegationDepth/checkout`；`adopt.js` 的 `lineage.set` / `graft` / `scheduleGraftRetry` 全部改用解析后的父；按 id 删继承待办逻辑未动。单测 `test-lineage-overlay.mjs`。
 
 #### ✅ B3（T3） host 接线 + 五条新路由 + graft 补跑
-`index.js` 的 `inject` 加 `sessionController`，`apply()` 创建 checkout 传给 collect / 路由 / 注入器；`src/host/checkout-routes.js`（新）实现 `POST /checkout`、`/checkout/resend`、`/branch/merge`、`/branch/discard`、`/branch/reopen`，全部走 `route()`，错误串 `checkout/…` / `merge/…`，`probeMergeInject` 失败时 `/branch/merge` 在登记 pending 前返回 `503 merge/inject-unavailable`；`/outlines` 增量 `branches` / `merges`（pending only）。`/checkout` 顺序：fork → 写 overlay →（claude）graft → prompt，单测 `test-graft-rerun.mjs` 用 spy 钉住。单测 `test-checkout-routes.mjs`。
+`index.js` 的 `inject` 加 `sessionController`，`apply()` 创建 checkout 传给 collect / 路由 / 注入器；`src/host/checkout-routes.js`（新）实现 `POST /checkout`、`/checkout/resend`、`/branch/merge`、`/branch/discard`、`/branch/reopen`，全部走 `route()`，错误串 `checkout/…` / `merge/…`，`probeMergeInject` 失败时 `/branch/merge` 在登记 pending 前返回 `503 merge/inject-unavailable`；`/outlines` 增量 `branches` / `merges`（pending only）。`/checkout` 顺序：fork → 写 overlay →（claude）graft → prompt，由 `test-checkout-routes.mjs` 里的 spy 钉住。单测 `test-checkout-routes.mjs`。
 
 #### ✅ B4（T4） 注入：pre-step 处理器、文本组装、限额、提取、日志对账
 `src/host/merge-inject.js`（新）：`buildMergeText`（模板 + 20 节点 / 24000 字符 / 单节点 6000 截断）、`extractTurnConclusion`、`sessionIdOf`、`registerMergeInject`（`ctx.effect` 里 `ctx.on('agent/pre-step')`；一次性消费先落盘再注入；无 pending 零 I/O；目标会话断言）、`reconcileMerges` / `reconcileOutlines`（source.kind 或正文 marker 对账）。`package.json` 加 peer `@deepseek-ai/dsh-llm: ^0.2.2-rc.2`（P2 结论：动态 import，静态不可解析；解析失败走 `merge/inject-unavailable`）。单测 `test-merge-inject.mjs`。
@@ -74,13 +74,13 @@ T5 起是框架搭建时顺手发现、以及 AGENTS.md §5 里原来的 P1。
 `src/client/{checkout-store,fork-kind,tail-ask,pending-row}.js`（新）+ `apply.js` / `hooks.js`：一个 `conversation.chat.turnTail` 条目里渲染占位行（三条渲染条件，fail-quiet）与「追问」入口（内联输入，Enter 提交 / Shift+Enter 换行 / Esc 取消，loading → 徽标「分支 · 运行中 / 已回答」，点徽标才 `open(childId)`，不自动切）；`checkoutStore.bump()` 驱动重拉。单测 `test-pending-row.mjs`、`test-checkout-store.mjs`。
 
 #### ✅ B6（T6） 树与详情卡：节点类型、灰显、subagent 只读与可见性、并回面板
-`tree.js / graph.js / rail.js / ui-detail.js`：checkout 节点带追问摘要、`status !== 'open'` 灰显；subagent 只读且 `reachesVisibleAncestor` 补进 `visible`（防环）；`node.kind` 进纯函数层；详情卡新增「并回主分支」「丢弃」「重新打开」，既有「合并」文案不改；并回面板列 `!inherited && !rewound`，顶部明示父会话，无「立即消化」，主会话在跑 / 未知时禁用并提示；`rail.js` 本地 `setNonce` 并入 `checkoutStore.bump()`。单测 `test-kind.mjs` + `test-card.mjs` 扩展。
+`tree.js / graph.js / rail.js / ui-detail.js / fork-kind.js`：checkout 节点带追问摘要徽标（问 / 并 / 丢，title 带完整追问与状态）、`status !== 'open'` 整体灰显（丢弃加删除线）；checkout 与 subagent 的树形动作（＋ / 分离 / 合并 / 删除 / 接回）统一冻结，checkout 保留并回 / 丢弃 / 重开；subagent 只读且 `reachesVisibleAncestor` 补进 `visible`（防环）；`node.kind` 进纯函数层；详情卡新增「并回主分支」「丢弃」「重新打开」，既有「合并」文案不改；并回面板列 `!inherited && !rewound`，顶部明示父会话，无「立即消化」，主会话在跑 / 未知时禁用并提示；`rail.js` 本地 `setNonce` 并入 `checkoutStore.bump()`。单测 `test-kind.mjs` + `test-card.mjs` 扩展。
 
 #### ✅ B7（T7） 契约 / 生命周期 / 切点测试补断言 + 文档回写
 `test-contract.mjs`：路由扫描正则修多级路径，钉死 9 路由集合、`/outlines` 增量形状、20 个错误码格式与必含码、`SETTINGS_NS`；`test-lifecycle.mjs`：停用后五条新路由与 `agent/pre-step` 监听消失、空装载/停用不写 `branches.json`、再启用 9 路由回来；`test-cut.mjs`：`anchorSeq → turn/end` 解析与四种拒绝。全部断言都先改坏实现确认变红再还原。文档：`DESIGN.md`（数据从哪来加两行、新 3.5 节、合并区分、fork 切点补句）、`NATIVE-BASELINE.md`（三条宿主事实）、本文件。
 
-#### ⏳ B8（T8） 隔离实例集成与验收 A1–A26（未完成）
-依赖隔离目录 `/home/ubuntu/sidechat-iso` 可写 + 新端口 + 独立 profile；当前会话文件策略 `workspace-write` 只能写 `/home/ubuntu/sidechat-plugin-dev`，`mkdir /home/ubuntu/sidechat-iso` 被拒，`dsh web --help` 写 prod profile 也 EACCES。按硬约束不擅自换路径、不碰 3080 / PROD；`ISO/PROBES.md` 与 `ISO/ACCEPTANCE.md` 待隔离权限放行或由 lead 起隔离实例后补跑（含 P0–P9 实例探针与 A1–A26 全部条目）。
+#### B8（T8） 隔离实例集成与验收 A1–A26（部分完成，见 `.iso/ACCEPTANCE.md`）
+由于会话文件策略只能写仓库，隔离环境改用仓库内 `.iso`（独立 `DSH_HOME`/profile/端口 3199，未碰 3080 与 `~/.dsh`），接口/日志类条目已按 A1–A26 记录；浏览器类（截图/交互）与 Claude 相关条目缺条件，已在 `.iso/ACCEPTANCE.md` 与 `.iso/PROBES.md` 标「未实测」。
 
 ### ✅ T9  点卡片外整张消失；给树留一条可拖的带子（railBand）              （2026-10-05）
 

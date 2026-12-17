@@ -334,7 +334,7 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 ### 存储：`branches.json`
 
 `$DSH_HOME/plugins/dsh-chat-tree/branches.json`，与 `shape.json` 同目录。`{version:1, revision, branches:{childId:{parent,cutSeq,cutTurn,question,requestId,questionSent,status:'open'|'merged'|'discarded',createdAt,nodes:{turn:'merged'|'discarded'},history:[…]}}, merges:{mergeId:{branch,target,nodes,text,createdAt,consumedAt,mainSeq}}}`。
-规矩同 shape：容错读（`version !== 1` / 字段缺失 → 当空 + warn，**不覆写**）；`atomicWrite` 落盘；进程内 promise 链串行写（读-改-写不丢补丁）；`apply()` 读一次进内存，写后重载；`requestId` 建索引做幂等；`GC_AFTER_MS = 30 天` 清掉已消费 / 已关闭的旧记录；`markConsumed` 先落盘再注入，落盘失败仍注入 + warn 靠日志对账补。`/outlines` 增量下发 `branches`（本 cwd）与 `merges`（**仅 pending**：`consumedAt == null`）。
+规矩同 shape：容错读（`version !== 1` / 字段缺失 → 当空 + warn，**不覆写**）；`atomicWrite` 落盘；进程内 promise 链串行写（读-改-写不丢补丁）；`apply()` 读一次进内存，写后重载；`requestId` 建索引做幂等。`gc(knownSessionIds, now)` 只删「会话列表里已不存在且 createdAt 早于 30 天前」的分支记录及其 merge（`createdAt` 缺失/非法也按可删）；**目前尚无生产调用点**（仅单测），账本会只增不减，待后续接线。`markConsumed` 先把内存置为已消费再落盘：落盘失败只 warn 返回 `false`，本进程不会重复注入，磁盘由日志对账（T4）补；进程崩溃窗口的极端情形见审查建议项。`/outlines` 增量下发 `branches`（子会话或父在本 cwd）与 `merges`（**仅 pending**：`consumedAt == null`）。
 
 ### 流程：`POST /checkout`
 
