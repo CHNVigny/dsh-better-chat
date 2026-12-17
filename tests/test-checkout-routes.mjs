@@ -175,7 +175,7 @@ try {
 				return {}
 			},
 		})
-		const { routes } = setup(host)
+		const { routes, checkout } = setup(host)
 		const r = await routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: 'q', requestId: 'req-6' })
 		check(r.warning === 'checkout/prompt-failed', 'prompt 失败时 200 + warning prompt-failed')
 		check(r.branch?.questionSent === false, 'prompt 失败时 questionSent=false')
@@ -188,6 +188,9 @@ try {
 		check(host.calls.filter(([name]) => name === 'prompt').length === 2, '已发出的分支不再重复 prompt')
 		await expectHttp(routes.resend({ branchId: 'child-1', requestId: 'other' }), 400, 'checkout/bad-request', 'resend requestId 不一致')
 		await expectHttp(routes.resend({ branchId: 'nope', requestId: 'req-6' }), 404, 'checkout/branch-not-found', 'resend 未知分支')
+		await routes.discardBranch({ branchId: 'child-1', revision: checkout.read().revision })
+		await expectHttp(routes.resend({ branchId: 'child-1', requestId: 'req-6' }), 409, 'merge/branch-closed', '已关闭分支不能重发')
+		check(host.calls.filter(([name]) => name === 'prompt').length === 2, '已关闭分支重发不触发 prompt')
 	}
 
 	// ---------- fork 失败：502、不写 overlay、不发 prompt ----------
@@ -310,6 +313,9 @@ try {
 		await expectHttp(routes.discardBranch({ branchId: 'child-1', revision: checkout.read().revision }), 409, 'merge/branch-closed', '已合并分支不能丢弃')
 		const reopened = await routes.reopenBranch({ branchId: 'child-1', revision: checkout.read().revision })
 		check(reopened.branch?.status === 'open' && reopened.branch?.nodes?.['3'] === 'merged', '重新打开保留已合并节点')
+		await expectHttp(routes.reopenBranch({ branchId: 'child-1', revision: checkout.read().revision + 1 }), 409, 'merge/stale', 'open 分支 reopen 也校验 revision')
+		const again = await routes.reopenBranch({ branchId: 'child-1', revision: checkout.read().revision })
+		check(again.branch?.status === 'open', 'revision 正确时 reopen 对 open 分支幂等')
 		await expectHttp(routes.mergeBranch({ branchId: 'child-1', nodes: [3], revision: checkout.read().revision }), 409, 'merge/no-nodes', '已合并节点不能重复并回')
 	}
 

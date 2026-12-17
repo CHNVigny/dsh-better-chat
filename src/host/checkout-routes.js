@@ -256,10 +256,12 @@ export function createCheckoutRoutes(ctx, deps) {
 		const branch = checkout.getBranch(branchId)
 		if (branch === undefined) throw new HttpError(404, 'checkout/branch-not-found')
 		if (branch.requestId !== requestId) throw badRequest(logger, 'requestId 与该分支不一致')
+		if (branch.status !== 'open') throw new HttpError(409, 'merge/branch-closed')
 		if (branch.questionSent === true) return { branch }
 
 		const controller = ctx.sessionController
 		let warning
+		let promptOk = false
 		try {
 			if (controller === undefined || typeof controller.prompt !== 'function') throw new Error('sessionController.prompt 不可用')
 			await controller.prompt(
@@ -271,10 +273,18 @@ export function createCheckoutRoutes(ctx, deps) {
 				},
 				new AbortController().signal,
 			)
-			await checkout.updateBranch(branchId, { questionSent: true })
+			promptOk = true
 		} catch (error) {
 			logger?.warn?.(`dsh-chat-tree: 重发追问失败 ${branchId}（${String(error?.code ?? error?.message ?? error)}）`)
 			warning = 'checkout/prompt-failed'
+		}
+		// prompt 已发出但状态没写进去：不能再报 prompt-failed（前端会以为没发出而让用户再点重发）
+		if (promptOk) {
+			try {
+				await checkout.updateBranch(branchId, { questionSent: true })
+			} catch (error) {
+				logger?.warn?.(`dsh-chat-tree: 记 questionSent 失败 ${branchId}（${String(error?.message ?? error)}）`)
+			}
 		}
 		const updated = checkout.getBranch(branchId) ?? branch
 		return { branch: updated, ...(warning !== undefined ? { warning } : {}) }
@@ -432,8 +442,8 @@ export function createCheckoutRoutes(ctx, deps) {
 		if (!isNonNegInt(revision)) throw badRequest(logger, 'revision')
 		const branch = checkout.getBranch(branchId)
 		if (branch === undefined) throw new HttpError(404, 'checkout/branch-not-found')
-		if (branch.status === 'open') return { branch }
 		if (checkout.read().revision !== revision) throw new HttpError(409, 'merge/stale')
+		if (branch.status === 'open') return { branch }
 
 		const existingNodes = branch.nodes !== null && typeof branch.nodes === 'object' ? branch.nodes : {}
 		const nextNodes = {}
