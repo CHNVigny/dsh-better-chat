@@ -50,6 +50,7 @@ npm test          # 先构建再跑十个测试脚本
 | `graft.js` | 把外部引擎的记忆嫁接给新分支 | ⚠️ 里面记着一条**还没修**的同类风险 |
 | `adopt.js` | 新分支一出生就接管 | 全同步，不许有时间窗 |
 | `collect.js` | 组装 `/outlines` 的响应体 | |
+| `checkout.js` | 追问分支 / 并回的账本 `branches.json`（原子写、串行、revision CAS、GC） | `shape.json` 一字不动；写操作一律走它的 promise 链 |
 | `http.js` | 路由外壳 + 信任围栏 | 加路由走 `route()`，别自己 `webServer.register`（那样就绕过了鉴权）|
 
 ### 浏览器半（`src/client/`）
