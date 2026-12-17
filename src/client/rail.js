@@ -537,7 +537,7 @@ export function Rail(props) {
 			style: {
 				position: 'absolute', top: `${-badgeSize * 0.35}px`, right: `${-badgeSize * 0.45}px`,
 				width: `${badgeSize}px`, height: `${badgeSize}px`, borderRadius: `${badgeSize / 2}px`,
-				background: C.bg, border: `1px solid ${ink}`, color: ink, boxSizing: 'border-box',
+				background: C.bg, border: `1px solid ${skin.ink}`, color: skin.ink, boxSizing: 'border-box',
 				fontSize: `${Math.max(7, badgeSize * 0.6)}px`, lineHeight: `${badgeSize - 2}px`, textAlign: 'center',
 				fontWeight: 600, pointerEvents: 'none', textDecoration: badge.struck ? 'line-through' : 'none',
 			},
