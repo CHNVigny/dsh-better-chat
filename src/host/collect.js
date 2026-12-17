@@ -34,11 +34,16 @@ function contextMissing(sessionId, isSeeded) {
 
 /**
  * 组装整个响应体。
+ *
+ * `checkout` 是 branches.json 账本（可选）：原生 fork 不写 `parentSession`，
+ * 追问分支的父子关系只活在账本里，得靠它兜底补血缘、并给前端带上分支元数据。
+ * 不传时行为与以前完全一致。
  * @param ctx - 插件 context
  * @param cwd - 只要这个工作目录下的会话；空表示全要
+ * @param checkout - 账本句柄（`createCheckout()`），可选
  * @returns {sessions:[...]}
  */
-export async function collect(ctx, cwd) {
+export async function collect(ctx, cwd, checkout) {
 	const snapshots = await ctx.sessionPersistence.list()
 	// ⚠️ 这个集合装的是**所有**会话，不是筛过 cwd 的那批。
 	//    它唯一的用处是末尾清理缓存 —— 要是只装本 cwd 的，那清理就成了
@@ -51,7 +56,10 @@ export async function collect(ctx, cwd) {
 
 	for (const snapshot of snapshots) {
 		const header = snapshot.header
-		lineage.set(header.id, header.parentSession) // 血缘表顺手刷新，graft 要顺着它往上找锚点
+		// 血缘表顺手刷新，graft 要顺着它往上找锚点。
+		// 原生 fork 不写 parentSession（追问分支就是这样），查不到时用账本兜底。
+		const parentId = header.parentSession ?? checkout?.parentOf(header.id)
+		if (parentId !== undefined) lineage.set(header.id, parentId)
 		known.add(header.id)
 		if (cwd && header.cwd !== cwd) continue
 		const outline = await outlineOf(ctx, snapshot)
@@ -59,10 +67,12 @@ export async function collect(ctx, cwd) {
 		// dsh-claude 的撤回只在旁车里，这儿再盖一次（rewind.js）。
 		const rewind = rewindStateOf(busy, header.id)
 		const turns = markRewound(outline.turns, rewind.ranges)
+		const branch = checkout?.isCheckoutBranch(header.id) ? checkout.getBranch(header.id) : undefined
 		sessions.push({
 			id: header.id,
 			cwd: header.cwd,
-			parentId: header.parentSession,
+			// 树上挂载点：解析后的父会话（原生 parentSession 优先，账本兜底）
+			parentId,
 			isSeeded: !!header.isSeeded,
 			createdAt: header.createdAt,
 			title: outline.title,
@@ -70,6 +80,20 @@ export async function collect(ctx, cwd) {
 			forkTurn: effectiveForkTurn(turns),
 			model: outline.model,
 			turns,
+			// 分叉种类 / 深度原样透给前端（子代理 fork 只读、不冒充用户分支）
+			...(header.origin !== undefined ? { origin: header.origin } : {}),
+			...(header.delegationDepth !== undefined ? { delegationDepth: header.delegationDepth } : {}),
+			// 追问分支的账本元数据（只读快照；节点文案由 T4 的 mergeTexts 注入）
+			...(branch !== undefined
+				? {
+						checkout: {
+							status: branch.status,
+							cutTurn: branch.cutTurn,
+							question: branch.question,
+							nodes: branch.nodes,
+						},
+					}
+				: {}),
 			// 这一轮没敢读旁车（它正在跑）。前端据此给个提示，并等它跑完再来拉一次。
 			...(rewind.pending ? { rewindPending: true } : {}),
 			// 正在跑的对话不给合并 —— 合并本身只写 shape.json 不危险，但那棵树的形状

@@ -7,6 +7,7 @@
  * ⚠️ 这件事只能挂在 host 的 `agent/created` 上。试过在浏览器里包
  *    `ctx.sessions.fork`，一次都没生效；原生消息行上那个分支按钮也绕得过去。
  */
+import { isSubagentFork } from './fork-kind.js'
 import { graft } from './graft.js'
 import { statusProbe } from './rewind.js'
 import { lineage } from './lineage.js'
@@ -147,12 +148,18 @@ export function scheduleGraftRetry(ctx, childId, parentId, turn, opts) {
  * 分支刚被造出来时接管它。**全程同步**，不留任何时间窗。
  * @param ctx - 插件 context
  * @param agent - 新建的 agent
+ * @param checkout - branches.json 账本（可选）：原生 fork 不写 parentSession，
+ *                   重启后 `agent/created` 重跑时靠它兜底找父会话
  */
-export function adoptBranch(ctx, agent) {
+export function adoptBranch(ctx, agent, checkout) {
 	const session = agent.session
 	const header = session.header || {}
 	if (header.isSeeded !== true) return // 不是分支，不管
-	lineage.set(session.id, header.parentSession)
+	const parent = header.parentSession ?? checkout?.parentOf?.(session.id)
+	if (parent !== undefined) lineage.set(session.id, parent)
+	// 子代理 fork 不走用户分支的接管：它的 header 没有 parentSession，待办是任务派发
+	// 链路的一部分，也没有要继承的外部记忆。硬跑只会给主会话排些莫名其妙的补接定时器。
+	if (isSubagentFork(header)) return
 
 	// ① 删掉继承来的待办。
 	// ⚠️ 别加"只认刚出生的分支"之类的前置判断：踩过一次，判断恒为 true，
@@ -173,11 +180,11 @@ export function adoptBranch(ctx, agent) {
 		// 赌反了是打死父会话正在跑的那一轮。
 		const status = statusProbe(ctx)
 		const turn = forkTurnOf(session)
-		const result = graft(session.id, header.parentSession, turn, (id) => status(id) !== 'idle')
+		const result = graft(session.id, parent, turn, (id) => status(id) !== 'idle')
 		if (result.grafted) ctx.logger?.info?.(`dsh-chat-tree: ${session.id} 已接上上下文 ${JSON.stringify(result)}`)
 		else if (result.reason === 'parent-busy') {
 			// 现在不读，但也不放弃 —— 排队等它跑完再补（见上面那段）
-			scheduleGraftRetry(ctx, session.id, header.parentSession, turn)
+			scheduleGraftRetry(ctx, session.id, parent, turn)
 			ctx.logger?.info?.(`dsh-chat-tree: ${session.id} 父会话正在跑，读它会打断那一轮 —— 已排队，等它空下来再接`)
 		} else if (result.reason !== 'native-context-is-enough') ctx.logger?.info?.(`dsh-chat-tree: ${session.id} 未接上下文（${result.reason}）`)
 	} catch (error) {
