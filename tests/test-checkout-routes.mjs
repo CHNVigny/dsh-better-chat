@@ -264,6 +264,31 @@ try {
 		await expectHttp(routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: 'q', requestId: 'r' }), 409, 'checkout/parent-busy', '父会话在跑时拒绝')
 	}
 
+	// ---------- 并发同 requestId：共享一次执行，不重复 fork/prompt ----------
+	{
+		let release
+		const gate = new Promise((resolve) => { release = resolve })
+		const host = makeHost({
+			eventsFor: { parent: parent.events, 'child-1': child.events },
+			forkImpl: async () => {
+				await gate
+				return { sessionId: 'child-1' }
+			},
+		})
+		const { checkout, routes } = setup(host)
+		const first = routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: '并发追问', requestId: 'req-concurrent' })
+		const second = routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: '并发追问', requestId: 'req-concurrent' })
+		release()
+		const [a, b] = await Promise.all([first, second])
+		check(a.branch?.id === 'child-1' && b.branch?.id === 'child-1', '两个并发请求拿到同一条分支')
+		check(host.calls.filter(([name]) => name === 'fork').length === 1, '并发同 requestId 只 fork 一次')
+		check(host.calls.filter(([name]) => name === 'prompt').length === 1, '并发同 requestId 只发一次 prompt')
+		check(Object.keys(checkout.read().branches).length === 1, '账本里只留一条分支记录')
+		const third = await routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: '并发追问', requestId: 'req-concurrent' })
+		check(third.deduped === true && third.branch?.id === 'child-1', '完成后同 requestId 继续幂等命中')
+		check(host.calls.filter(([name]) => name === 'fork').length === 1, '幂等命中不再 fork')
+	}
+
 	// ---------- merge / discard / reopen ----------
 	{
 		const host = makeHost({ eventsFor: { parent: parent.events, 'child-1': child.events } })

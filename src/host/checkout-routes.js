@@ -74,6 +74,9 @@ export function createCheckoutRoutes(ctx, deps) {
 	const now = deps.now ?? (() => new Date().toISOString())
 	const newId = deps.newId ?? (() => randomUUID())
 	const status = statusProbe(ctx)
+	// 同 requestId 的在途建分支任务：并发双击/重试共享一次 fork/prompt，
+	// 避免各建一条分支（后面那条还会因为 childId 冲突写盘失败）。
+	const inflightCheckouts = new Map()
 
 	/** 写盘失败统一回 500；日志留原始错误。 */
 	const writeFailed = (what, error) => {
@@ -94,6 +97,17 @@ export function createCheckoutRoutes(ctx, deps) {
 		if (!isText(question, QUESTION_MAX_CHARS)) throw badRequest(logger, 'question')
 		if (!isText(requestId, REQUEST_ID_MAX_CHARS)) throw badRequest(logger, 'requestId')
 
+		const running = inflightCheckouts.get(requestId)
+		if (running !== undefined) return running
+		const task = executeCheckout({ sessionId, anchorSeq, question, requestId }).finally(() => {
+			if (inflightCheckouts.get(requestId) === task) inflightCheckouts.delete(requestId)
+		})
+		inflightCheckouts.set(requestId, task)
+		return task
+	}
+
+	/** 真正执行建分支九步（同一 requestId 的并发请求共用同一份任务）。 */
+	async function executeCheckout({ sessionId, anchorSeq, question, requestId }) {
 		// 2. 幂等：同一个 requestId 直接给回已有分支（哪怕父会话已经变了）。
 		const existing = checkout.branchByRequestId(requestId)
 		if (existing !== undefined) return { branch: existing, deduped: true }
