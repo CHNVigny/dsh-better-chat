@@ -6,6 +6,8 @@
  * → 交给 graph.js 摊成节点。
  */
 
+import { isTreeActionBlocked } from './fork-kind.js'
+
 // ===== 节点 key：全插件唯一的"一个节点"的写法 =====
 //
 // 一个节点 = (会话, 该会话自己的第几轮)，写成 `<sessionId>:<turn>`；树根那个空节点
@@ -393,6 +395,8 @@ export function cutSet(detached, sessions) {
  * @returns 'none' 什么都不该做（也不画按钮） | 'fresh' 开新对话 | 'fork' 真的开岔路
  */
 export function branchAction(node) {
+	// 追问 checkout 与 subagent 只读：不许改树形（＋ 一律不画）
+	if (isTreeActionBlocked(node)) return 'none'
 	// 撤回掉的轮次：claude 那边连锚点都一起删了（planRewind），
 	// 从这儿开分支只会开出一条没有上下文的失忆分支，不如不给按钮。
 	if (node.rewound === true) return 'none'

@@ -44,7 +44,7 @@ import {
 	rootKeyOf,
 } from './tree.js'
 import { buildGraph } from './graph.js'
-import { branchKindOf, isSubagentFork } from './fork-kind.js'
+import { branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked } from './fork-kind.js'
 import { branchesList, checkoutStore, mergesList } from './checkout-store.js'
 import { PendingRow, ownsLastTurn, pendingRowsFor, pendingText } from './pending-row.js'
 import { AskTail, askErrorText } from './tail-ask.js'
@@ -133,7 +133,7 @@ export const __pure = {
 	// 图
 	buildGraph, elide, fisheye, FADE, anchorNode,
 	// 追问分支：分叉种类、共享刷新 store、占位行 / 尾部入口
-	branchKindOf, isSubagentFork, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText,
+	branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText,
 	// 左侧会话列表怎么折：算座位的纯函数，以及往宿主行上贴记号的那半（测试用假 DOM 喂它）
 	foldHeads, foldRows, nextOpen, readOpenTrees, writeOpenTrees, OPEN_KEY,
 	applyFold, clearFold, foldReport, sessionIdOf, unitOf, FOLD_ATTR, FOLD_BUTTON,

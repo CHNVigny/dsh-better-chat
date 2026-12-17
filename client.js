@@ -782,6 +782,7 @@ window.__ModuleLoader__.load({
 		 * → 交给 graph.js 摊成节点。
 		 */
 
+
 		// ===== 节点 key：全插件唯一的"一个节点"的写法 =====
 		//
 		// 一个节点 = (会话, 该会话自己的第几轮)，写成 `<sessionId>:<turn>`；树根那个空节点
@@ -1169,6 +1170,8 @@ window.__ModuleLoader__.load({
 		 * @returns 'none' 什么都不该做（也不画按钮） | 'fresh' 开新对话 | 'fork' 真的开岔路
 		 */
 		function branchAction(node) {
+			// 追问 checkout 与 subagent 只读：不许改树形（＋ 一律不画）
+			if (isTreeActionBlocked(node)) return 'none'
 			// 撤回掉的轮次：claude 那边连锚点都一起删了（planRewind），
 			// 从这儿开分支只会开出一条没有上下文的失忆分支，不如不给按钮。
 			if (node.rewound === true) return 'none'
@@ -1400,6 +1403,62 @@ window.__ModuleLoader__.load({
 			if (isSubagentFork(session)) return 'subagent'
 			if (session.parentId !== undefined || session.forkTurn !== undefined) return 'fork'
 			return 'main'
+		}
+
+
+		/**
+		 * 追问（checkout）节点的树徽标。
+		 *
+		 * 树上的点很小，徽标只画一个短字（问 / 并 / 丢），完整追问与状态放在 title 里；
+		 * `dimmed` 给已并回 / 已丢弃的分支做整体灰显，`struck` 给丢弃的分支加删除线。
+		 * @param node - graph 节点（带 `branchKind` 与 `checkout` 摘要）
+		 * @returns `{kind,label,title,dimmed,struck,status,question,summary}`；不是 checkout 节点返回 undefined
+		 */
+		function checkoutBadgeOf(node) {
+			if (node === null || typeof node !== 'object') return undefined
+			if (node.branchKind !== 'checkout') return undefined
+			const checkout = node.checkout
+			if (checkout === null || typeof checkout !== 'object') return undefined
+			const question = typeof checkout.question === 'string' ? checkout.question.replace(/\s+/g, ' ').trim() : ''
+			const summary = question.length > 16 ? `${question.slice(0, 16)}…` : question
+			const status = checkout.status === 'merged' || checkout.status === 'discarded' ? checkout.status : 'open'
+			const mergedCount = Object.values(checkout.nodes || {}).filter((value) => value === 'merged').length
+			const state = status === 'merged' ? `已并回 ${mergedCount} 个节点` : status === 'discarded' ? '已丢弃' : ''
+			const title = [`追问${summary === '' ? '' : `：${summary}`}`, state].filter(Boolean).join(' · ')
+			return {
+				kind: 'checkout',
+				label: status === 'merged' ? '并' : status === 'discarded' ? '丢' : '问',
+				title: question === '' ? title : `${title}\n${question}`,
+				dimmed: status !== 'open',
+				struck: status === 'discarded',
+				status, question, summary,
+			}
+		}
+
+		/**
+		 * 树节点徽标的总入口：checkout 追问徽标优先，其次多智能体只读徽标。
+		 * @param node - graph 节点
+		 * @returns 徽标摘要；普通节点返回 undefined
+		 */
+		function branchBadgeOf(node) {
+			const badge = checkoutBadgeOf(node)
+			if (badge !== undefined) return badge
+			if (node !== null && typeof node === 'object' && node.branchKind === 'subagent') {
+				return { kind: 'subagent', label: '多', title: '多智能体分叉（只读）', dimmed: false, struck: false }
+			}
+			return undefined
+		}
+
+
+		/**
+		 * 树形结构动作（＋ / 合并 / 分离 / 接回 / 删除）是否对该节点冻结。
+		 * checkout 只允许并回 / 丢弃 / 重新打开；subagent 只读。两者都不许改树形。
+		 * @param node - graph 节点
+		 * @returns 冻结为 true
+		 */
+		function isTreeActionBlocked(node) {
+			if (node === null || typeof node !== 'object') return false
+			return node.branchKind === 'checkout' || node.branchKind === 'subagent'
 		}
 
 		// ===== fold.js =================================================
@@ -6183,6 +6242,8 @@ window.__ModuleLoader__.load({
 			const starred = shown && (props.favorites || new Set()).has(key)
 			// 多智能体分叉只读（不渲染改树形 / 开分支 / 删除 / 并回 / 丢弃）
 			const readonly = shown && node.branchKind === 'subagent'
+			// checkout / subagent 的树形动作冻结（checkout 仍保留下面的并回 / 丢弃 / 重新打开）
+			const structureLocked = shown && isTreeActionBlocked(node)
 			// 追问 checkout 分支：账本摘要挂在 session.checkout 上（collect 给的）
 			const isCheckout = shown && node.branchKind === 'checkout' && node.session.checkout !== null && typeof node.session.checkout === 'object'
 			const checkoutStatus = isCheckout ? node.session.checkout.status : undefined
@@ -6325,24 +6386,24 @@ window.__ModuleLoader__.load({
 				// 改树形那三颗：只有展开档才露面，但露面时和 ＋ / ☆ 并排在这一行。
 				// ⚠️ 有未保存的草稿时一律灰掉：它们每一个都会触发重画，而重画就意味着草稿悄悄没了。
 				//    只是光标停在框里、还没改动的话不灰 —— 那会儿没东西可丢，灰掉纯属碍事。
-				readonly || !expanded || node.cut !== true
+				structureLocked || !expanded || node.cut !== true
 					? null
 					: dirty
 						? blocked('⇤', '先保存或放弃这次改名')
 						: button('⇤', '把这条支线接回原来那棵树', () => props.onJoin(node)),
-				readonly || !expanded || !props.detachable
+				structureLocked || !expanded || !props.detachable
 					? null
 					: dirty
 						? blocked('⇥', '先保存或放弃这次改名')
 						: button('⇥', '把这条支线拆成独立的一棵树', () => props.onDetach(node)),
 				// 合并整棵对话。挂在树根那个空节点上：合并是**整棵树对整棵树**的，
 				// 不是某个节点对某个节点，挂在中间任何一个节点上都会让人以为"接到这儿"。
-				readonly || !expanded || !isEmpty || (props.targets || []).length === 0
+				structureLocked || !expanded || !isEmpty || (props.targets || []).length === 0
 					? null
 					: dirty
 						? blocked('⊕', '先保存或放弃这次改名')
 						: button(merging ? '×' : '⊕', merging ? '收起' : '把别的对话合并进这棵树', () => setMerging(!merging)),
-				readonly || branchAction(node) === 'none'
+				structureLocked || branchAction(node) === 'none'
 					? null
 					: dirty
 						? blocked('＋', '先保存或放弃这次改名')
@@ -6361,7 +6422,7 @@ window.__ModuleLoader__.load({
 				// （只有支线头一个节点能删，删的是整条支线 = 归档）。**第一下不删**，摊开下面那行确认，
 				// 第二下才叫 onDelete —— 这是全卡片唯一会让东西从树上消失的动作。
 				// 宿主没有归档服务（canDelete 为 false）就整颗不画：画一颗永远灰的只会招来"为什么按不了"。
-				readonly || !expanded || props.canDelete !== true
+				structureLocked || !expanded || props.canDelete !== true
 					? null
 					: dirty
 						? blocked('✕', '先保存或放弃这次改名')
@@ -7939,9 +8000,12 @@ window.__ModuleLoader__.load({
 				const isHover = hover !== null && hover.node === node
 				const eye = eyeOf(node)
 				const size = dotSizeOf(kindOf(node), dotSize, eye.scale)
+				// 追问分支的树徽标：问 / 并 / 丢 + 追问摘要（title）；已并回 / 已丢弃整体灰显。
+				const badge = branchBadgeOf(node)
+				const closedBranch = badge !== undefined && badge.dimmed === true
 				// 滑上去就把淡出撤掉，但**不改尺寸** —— size 决定 left/top，一变就整个点跳一下，
 				// transition 只过渡 transform/opacity，拦不住这种位移。放大交给已有的 scale(1.4)。
-				const alpha = isHover ? 1 : eye.alpha
+				const alpha = (isHover ? 1 : eye.alpha) * (closedBranch ? 0.45 : 1)
 				// ⚠️ 点上**不再**挂 onMouseEnter。换目标一律走容器那一个 mousemove 做 hover intent，
 				//    否则赶路途中压过的每个点都会抢走卡片 —— ＋ 就永远够不着（DESIGN.md §6）。
 				const jump = () => (node.entry === undefined ? api.open(node.session.id) : api.jump(jumpTarget(node, current), node.entry.turn, node.entry.seq))
@@ -7966,10 +8030,11 @@ window.__ModuleLoader__.load({
 				const skin = star === undefined ? inkOf(kindOf(node), node.active, isFocused, theme) : star
 				// 列距压到比这个形状还窄时等比缩小（见上面 fitOf）；没压时 drawn === size
 				const drawn = size * fitOf(node, size)
+				const badgeSize = Math.max(10, drawn * 0.7)
 				parts.push(h('span', {
 					key: `d${node.key}`,
-					// 多智能体分叉只读：悬停文案说清楚为什么点开没有改结构按钮
-					...(node.branchKind === 'subagent' ? { title: '多智能体分叉（只读）' } : {}),
+					// 多智能体分叉只读 / 追问摘要：悬停文案说清楚分叉种类与状态
+					...(badge === undefined ? {} : { title: badge.title }),
 					style: Object.assign(
 						{ position: 'absolute', left: `${x - drawn / 2}px`, top: `${y - drawn / 2}px`, cursor: 'pointer' },
 						TAPPABLE,
@@ -7983,7 +8048,17 @@ window.__ModuleLoader__.load({
 						phaseOf(node) === 'melt' ? { transition: 'border-color .4s ease, background .4s ease, color .4s ease, transform .12s ease, opacity .12s ease' } : {},
 					),
 					onClick: go,
-				}, dotInside(shape, drawn, skin, (1.5 * drawn) / Z.dot, star === undefined && dashedOf(kindOf(node)))))
+				}, dotInside(shape, drawn, skin, (1.5 * drawn) / Z.dot, star === undefined && dashedOf(kindOf(node))), badge === undefined ? null : h('span', {
+					key: 'badge',
+					title: badge.title,
+					style: {
+						position: 'absolute', top: `${-badgeSize * 0.35}px`, right: `${-badgeSize * 0.45}px`,
+						width: `${badgeSize}px`, height: `${badgeSize}px`, borderRadius: `${badgeSize / 2}px`,
+						background: C.bg, border: `1px solid ${ink}`, color: ink, boxSizing: 'border-box',
+						fontSize: `${Math.max(7, badgeSize * 0.6)}px`, lineHeight: `${badgeSize - 2}px`, textAlign: 'center',
+						fontWeight: 600, pointerEvents: 'none', textDecoration: badge.struck ? 'line-through' : 'none',
+					},
+				}, badge.label)))
 				// 透明加宽命中区：点很小，直接点很难中
 				parts.push(h('span', {
 					key: `hit${node.key}`,
@@ -8204,7 +8279,7 @@ window.__ModuleLoader__.load({
 			// 图
 			buildGraph, elide, fisheye, FADE, anchorNode,
 			// 追问分支：分叉种类、共享刷新 store、占位行 / 尾部入口
-			branchKindOf, isSubagentFork, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText,
+			branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText,
 			// 左侧会话列表怎么折：算座位的纯函数，以及往宿主行上贴记号的那半（测试用假 DOM 喂它）
 			foldHeads, foldRows, nextOpen, readOpenTrees, writeOpenTrees, OPEN_KEY,
 			applyFold, clearFold, foldReport, sessionIdOf, unitOf, FOLD_ATTR, FOLD_BUTTON,

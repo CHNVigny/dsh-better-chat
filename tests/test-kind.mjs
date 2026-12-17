@@ -14,7 +14,7 @@
 import { check, loadClientPure, report } from './test-kit.mjs'
 
 const pure = await loadClientPure()
-const { branchKindOf, isSubagentFork, reachesVisibleAncestor, buildGraph, visibleTree, conversationOf } = pure
+const { branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked, branchAction, reachesVisibleAncestor, buildGraph, visibleTree, conversationOf } = pure
 
 console.log('用例 1：branchKindOf 优先级 —— checkout > subagent > fork > main')
 {
@@ -84,6 +84,41 @@ console.log('用例 4：buildGraph 节点带 branchKind，kind 仍是视觉角�
 	check(nodeOf('sub').branchKind === 'subagent', '子代理节点 branchKind=subagent')
 	check(nodeOf('plain').branchKind === 'fork', '普通 fork 节点 branchKind=fork')
 	check(nodeOf('main').branchKind === 'main', '主分支节点 branchKind=main')
+}
+
+console.log('用例 5：checkout 徽标摘要 —— 问 / 并 / 丢、灰显与删除线')
+{
+	check(checkoutBadgeOf(null) === undefined && checkoutBadgeOf({ branchKind: 'fork' }) === undefined, '非 checkout 节点没有徽标')
+	check(checkoutBadgeOf({ branchKind: 'checkout', checkout: null }) === undefined, '缺 checkout 摘要没有徽标')
+	const open = checkoutBadgeOf({ branchKind: 'checkout', checkout: { status: 'open', question: '  为什么  会这样？\n继续  ', nodes: {} } })
+	check(open !== undefined && open.label === '问' && open.dimmed === false && open.struck === false, 'open：问、不灰显、不划掉')
+	check(open.summary === '为什么 会这样？ 继续' && open.title.includes('追问：为什么 会这样？ 继续'), '连续空白压成一个，title 带追问摘要')
+	check(open.title.includes('\n为什么 会这样？ 继续'), 'title 带完整追问')
+	const long = checkoutBadgeOf({ branchKind: 'checkout', checkout: { status: 'open', question: '一二三四五六七八九十十一十二十三十四十五' } })
+	check(long.summary === '一二三四五六七八九十十一十二十三十四十五…' ? false : long.summary.length === 17 && long.summary.endsWith('…'), `长追问截成 16 字加省略号，实际 ${long.summary}`)
+	const merged = checkoutBadgeOf({ branchKind: 'checkout', checkout: { status: 'merged', question: '追问', nodes: { 2: 'merged', 3: 'merged', 4: 'discarded' } } })
+	check(merged.label === '并' && merged.dimmed === true && merged.struck === false, 'merged：并、灰显、不划掉')
+	check(merged.title.includes('已并回 2 个节点'), 'merged：title 带已并回节点数')
+	const dropped = checkoutBadgeOf({ branchKind: 'checkout', checkout: { status: 'discarded', question: '追问', nodes: {} } })
+	check(dropped.label === '丢' && dropped.dimmed === true && dropped.struck === true && dropped.title.includes('已丢弃'), 'discarded：丢、灰显、删除线')
+	const empty = checkoutBadgeOf({ branchKind: 'checkout', checkout: { status: 'open' } })
+	check(empty !== undefined && empty.summary === '' && empty.title.startsWith('追问'), '没有追问文字时仍有徽标')
+	const sub = branchBadgeOf({ branchKind: 'subagent' })
+	check(sub !== undefined && sub.kind === 'subagent' && sub.label === '多' && sub.title.includes('只读') && sub.dimmed === false, 'subagent：多、只读、不灰显')
+	const co = branchBadgeOf({ branchKind: 'checkout', checkout: { status: 'open', question: '问' }, origin: 'subagent' })
+	check(co.kind === 'checkout', 'checkout 徽标压过 subagent')
+	check(branchBadgeOf({ branchKind: 'fork' }) === undefined && branchBadgeOf(null) === undefined, '普通节点没有徽标')
+}
+
+console.log('用例 6：checkout / subagent 的树形动作冻结')
+{
+	check(isTreeActionBlocked({ branchKind: 'main' }) === false && isTreeActionBlocked({ branchKind: 'fork' }) === false, '主分支 / 普通 fork 可改树形')
+	check(isTreeActionBlocked({ branchKind: 'checkout' }) === true && isTreeActionBlocked({ branchKind: 'subagent' }) === true, 'checkout / subagent 冻结')
+	check(isTreeActionBlocked(null) === false && isTreeActionBlocked({}) === false, '空对象不冻结')
+	const node = { branchKind: 'checkout', entry: { turn: 1 }, children: [{ key: 'x' }], rewound: false }
+	check(branchAction(node) === 'none', 'checkout 节点即使有孩子也不给 ＋')
+	check(branchAction({ branchKind: 'subagent', entry: { turn: 1 }, children: [{ key: 'x' }] }) === 'none', 'subagent 节点不给 ＋')
+	check(branchAction({ branchKind: 'fork', entry: { turn: 1 }, children: [{ key: 'x' }] }) === 'fork', '普通 fork 仍照旧可开分支')
 }
 
 report()

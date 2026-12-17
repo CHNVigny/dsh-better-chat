@@ -16,6 +16,7 @@
 import { h, react } from './runtime.js'
 import { C, Z } from './const.js'
 import { branchAction, deleteBlockedWhy, deletePlan, forkBlockedWhy, isBranchHead } from './tree.js'
+import { isTreeActionBlocked } from './fork-kind.js'
 import { NO_ZOOM, TAPPABLE, useHover } from './pointer.js'
 import { CUSTOM, GLYPH_STORE_MAX, PICTURE, RARE_SHAPES, SHAPES, favShape, preview } from './shapes.js'
 import { upload } from './icon-upload.js'
@@ -732,6 +733,8 @@ export function Detail(props) {
 	const starred = shown && (props.favorites || new Set()).has(key)
 	// 多智能体分叉只读（不渲染改树形 / 开分支 / 删除 / 并回 / 丢弃）
 	const readonly = shown && node.branchKind === 'subagent'
+	// checkout / subagent 的树形动作冻结（checkout 仍保留下面的并回 / 丢弃 / 重新打开）
+	const structureLocked = shown && isTreeActionBlocked(node)
 	// 追问 checkout 分支：账本摘要挂在 session.checkout 上（collect 给的）
 	const isCheckout = shown && node.branchKind === 'checkout' && node.session.checkout !== null && typeof node.session.checkout === 'object'
 	const checkoutStatus = isCheckout ? node.session.checkout.status : undefined
@@ -874,24 +877,24 @@ export function Detail(props) {
 		// 改树形那三颗：只有展开档才露面，但露面时和 ＋ / ☆ 并排在这一行。
 		// ⚠️ 有未保存的草稿时一律灰掉：它们每一个都会触发重画，而重画就意味着草稿悄悄没了。
 		//    只是光标停在框里、还没改动的话不灰 —— 那会儿没东西可丢，灰掉纯属碍事。
-		readonly || !expanded || node.cut !== true
+		structureLocked || !expanded || node.cut !== true
 			? null
 			: dirty
 				? blocked('⇤', '先保存或放弃这次改名')
 				: button('⇤', '把这条支线接回原来那棵树', () => props.onJoin(node)),
-		readonly || !expanded || !props.detachable
+		structureLocked || !expanded || !props.detachable
 			? null
 			: dirty
 				? blocked('⇥', '先保存或放弃这次改名')
 				: button('⇥', '把这条支线拆成独立的一棵树', () => props.onDetach(node)),
 		// 合并整棵对话。挂在树根那个空节点上：合并是**整棵树对整棵树**的，
 		// 不是某个节点对某个节点，挂在中间任何一个节点上都会让人以为"接到这儿"。
-		readonly || !expanded || !isEmpty || (props.targets || []).length === 0
+		structureLocked || !expanded || !isEmpty || (props.targets || []).length === 0
 			? null
 			: dirty
 				? blocked('⊕', '先保存或放弃这次改名')
 				: button(merging ? '×' : '⊕', merging ? '收起' : '把别的对话合并进这棵树', () => setMerging(!merging)),
-		readonly || branchAction(node) === 'none'
+		structureLocked || branchAction(node) === 'none'
 			? null
 			: dirty
 				? blocked('＋', '先保存或放弃这次改名')
@@ -910,7 +913,7 @@ export function Detail(props) {
 		// （只有支线头一个节点能删，删的是整条支线 = 归档）。**第一下不删**，摊开下面那行确认，
 		// 第二下才叫 onDelete —— 这是全卡片唯一会让东西从树上消失的动作。
 		// 宿主没有归档服务（canDelete 为 false）就整颗不画：画一颗永远灰的只会招来"为什么按不了"。
-		readonly || !expanded || props.canDelete !== true
+		structureLocked || !expanded || props.canDelete !== true
 			? null
 			: dirty
 				? blocked('✕', '先保存或放弃这次改名')

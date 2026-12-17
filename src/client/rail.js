@@ -18,7 +18,7 @@ import { TAPPABLE, overRail, tapNext, useHover } from './pointer.js'
 import { themeFrom, visibleRange } from './settings-model.js'
 import { Detail } from './ui-detail.js'
 import { checkoutStore, branchesList } from './checkout-store.js'
-import { isSubagentFork } from './fork-kind.js'
+import { branchBadgeOf, isSubagentFork } from './fork-kind.js'
 
 /** 树本体。 */
 export function Rail(props) {
@@ -483,9 +483,12 @@ export function Rail(props) {
 		const isHover = hover !== null && hover.node === node
 		const eye = eyeOf(node)
 		const size = dotSizeOf(kindOf(node), dotSize, eye.scale)
+		// 追问分支的树徽标：问 / 并 / 丢 + 追问摘要（title）；已并回 / 已丢弃整体灰显。
+		const badge = branchBadgeOf(node)
+		const closedBranch = badge !== undefined && badge.dimmed === true
 		// 滑上去就把淡出撤掉，但**不改尺寸** —— size 决定 left/top，一变就整个点跳一下，
 		// transition 只过渡 transform/opacity，拦不住这种位移。放大交给已有的 scale(1.4)。
-		const alpha = isHover ? 1 : eye.alpha
+		const alpha = (isHover ? 1 : eye.alpha) * (closedBranch ? 0.45 : 1)
 		// ⚠️ 点上**不再**挂 onMouseEnter。换目标一律走容器那一个 mousemove 做 hover intent，
 		//    否则赶路途中压过的每个点都会抢走卡片 —— ＋ 就永远够不着（DESIGN.md §6）。
 		const jump = () => (node.entry === undefined ? api.open(node.session.id) : api.jump(jumpTarget(node, current), node.entry.turn, node.entry.seq))
@@ -510,10 +513,11 @@ export function Rail(props) {
 		const skin = star === undefined ? inkOf(kindOf(node), node.active, isFocused, theme) : star
 		// 列距压到比这个形状还窄时等比缩小（见上面 fitOf）；没压时 drawn === size
 		const drawn = size * fitOf(node, size)
+		const badgeSize = Math.max(10, drawn * 0.7)
 		parts.push(h('span', {
 			key: `d${node.key}`,
-			// 多智能体分叉只读：悬停文案说清楚为什么点开没有改结构按钮
-			...(node.branchKind === 'subagent' ? { title: '多智能体分叉（只读）' } : {}),
+			// 多智能体分叉只读 / 追问摘要：悬停文案说清楚分叉种类与状态
+			...(badge === undefined ? {} : { title: badge.title }),
 			style: Object.assign(
 				{ position: 'absolute', left: `${x - drawn / 2}px`, top: `${y - drawn / 2}px`, cursor: 'pointer' },
 				TAPPABLE,
@@ -527,7 +531,17 @@ export function Rail(props) {
 				phaseOf(node) === 'melt' ? { transition: 'border-color .4s ease, background .4s ease, color .4s ease, transform .12s ease, opacity .12s ease' } : {},
 			),
 			onClick: go,
-		}, dotInside(shape, drawn, skin, (1.5 * drawn) / Z.dot, star === undefined && dashedOf(kindOf(node)))))
+		}, dotInside(shape, drawn, skin, (1.5 * drawn) / Z.dot, star === undefined && dashedOf(kindOf(node))), badge === undefined ? null : h('span', {
+			key: 'badge',
+			title: badge.title,
+			style: {
+				position: 'absolute', top: `${-badgeSize * 0.35}px`, right: `${-badgeSize * 0.45}px`,
+				width: `${badgeSize}px`, height: `${badgeSize}px`, borderRadius: `${badgeSize / 2}px`,
+				background: C.bg, border: `1px solid ${ink}`, color: ink, boxSizing: 'border-box',
+				fontSize: `${Math.max(7, badgeSize * 0.6)}px`, lineHeight: `${badgeSize - 2}px`, textAlign: 'center',
+				fontWeight: 600, pointerEvents: 'none', textDecoration: badge.struck ? 'line-through' : 'none',
+			},
+		}, badge.label)))
 		// 透明加宽命中区：点很小，直接点很难中
 		parts.push(h('span', {
 			key: `hit${node.key}`,

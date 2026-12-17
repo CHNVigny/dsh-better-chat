@@ -397,6 +397,16 @@ console.log('用例 11：追问分支详情卡 —— 并回面板只列自有�
 		return card
 	}
 
+	// 追问分支的结构动作一律不渲染（即使它有孩子 / 可分离 / 可删除 / 有目标树）
+	const locked = openCard(node({ node: { key: 'CO:2', children: [{ key: 'CO:3' }], cut: true } }), extra({ detachable: true, canDelete: true, targets: [{ tree: 'T', title: '其它树', turns: 2 }] }))
+	locked.card.fire(locked.card.el, 'onDoubleClick')
+	check(locked.card.byTitle(FORK) === undefined, '追问分支不渲染 ＋')
+	check(locked.card.byTitle(DETACH) === undefined, '追问分支不渲染分离')
+	check(locked.card.byTitle(DELETE) === undefined, '追问分支不渲染删除')
+	check(locked.card.byTitle('把这条支线接回原来那棵树') === undefined, '追问分支不渲染接回')
+	check(locked.card.byText('并回主分支') !== undefined && locked.card.byText('丢弃') !== undefined, '追问分支保留并回 / 丢弃')
+	locked.card.unmount()
+
 	// 收起档就有问答徽标与状态
 	const closed = openCard(node(), extra())
 	check(closed.titles().some((title) => title === '一个追问问题'), '收起档带追问摘要徽标（title 是完整问题）')
