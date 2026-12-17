@@ -370,6 +370,14 @@ seq16 user/message「累加3呢」 turn2 → 助手："当前会话里没有前�
 Claude 会话同样中招，只是少一轮而不是全丢（`forkTurnOf` 看的是原始事件，合成的 turn/end
 不在继承段里，graft 自然接在 N-1；树却画在 N）。
 
+### 宿主事实：fork 血缘、pre-step 注入、turnTail 的 owner.seq（2026-12-18）
+
+追问 checkout（`DESIGN.md` 3.5）依赖的三条宿主行为（设计稿取证：`DESIGN-checkout-m4.md` §0 的 0.2.2-rc.5 源码基线）：
+
+- **`sessionController.fork` 不写 `parentSession`**：`SC/commands.ts:279-291` 调 `agents.create({ sessionId, seed, inheritedEventCount, meta: { cwd, isSeeded, agentPreset }, … })`，`meta` 里没有父会话 id，header 上也就没有 `parentSession`。所以原生 fork 出来的分支必须由插件自己的 overlay（`branches.json`）给出显式血缘，`collect` / `adopt` 再用 `header.parentSession ?? checkout.parentOf(id)` 兜底。子会话在 fork 里由宿主 `workspace.attachSession(childId)`（`:302`），会正常出现在会话列表里。
+- **`agent/pre-step` 是 waterfall，注入消息会写进主会话日志**：`AG/src/runtime-types.ts:351` 的 `payload = {agent, messages, turn, step, signal, modelSelection}`，`next()` 返回 `{kind:'enter', messages}`；`AL/src/agent.ts:441-478` 的 `firstAttempt` 把 `decision.messages` 逐条 append 进日志，所以注入的 `user/message` 会成为主会话正文里一条真实的 context / 插件注入行（不是普通用户气泡），且同一轮只写一次。处理器里消费状态必须**先落盘再返回**，日志是唯一真相（`/outlines` 用 `source.kind='plugin:chat-tree'` 或正文 marker 对账）。
+- **`conversation.chat.turnTail` 的 `owner.seq` 是收尾助手消息的 seq**：`CHAT/chat/TurnTailNodeView.tsx:43-51`，插槽把这一行对应的 `turn` 与 `owner.seq` 交给组件。追问入口用它当锚点，但**不由它决定切点语义**：host 从 `anchorSeq` 往后找第一条 `turn/end`（`checkout-routes.js`），再校验该轮 `reason.kind === 'completed'`、有回答文本、未被 replace 遮掉。
+
 ### 桌面版怎么装插件
 
 - 官方入口是应用里的 **设置 → 插件 → 安装**，填 `dsh-chat-tree`（npm）/ `github:…` / `link:D:/绝对路径`

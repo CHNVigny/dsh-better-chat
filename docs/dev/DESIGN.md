@@ -62,6 +62,8 @@
 | 那一轮答完了没 | `turn/end` 的 `reason.kind === 'completed'` |
 | 现在滑到哪一轮 | DOM 上的 `[data-chat-turn]` |
 | 节点自定义名字 | localStorage（唯一自研存储） |
+| 分支血缘（追问 checkout） | `$DSH_HOME/plugins/dsh-chat-tree/branches.json` 的 `branches`（显式标记，权威）+ session header 的 `parentSession`（兜底） |
+| 并回主线的结论 | 主会话下一次起轮时 `agent/pre-step` 注入的 `user/message`（`source.kind='plugin:chat-tree'` + 正文末尾 marker） |
 
 好处：树永远和真实状态一致（它就是真实状态的一个视图），插件删了什么都不坏，不需要迁移。
 
@@ -312,6 +314,62 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 这四条外加图片前缀，test-net 一条一条钉着 —— 它们的失败方式全是静默的。
 
 ---
+
+## 3.5 追问 checkout 与并回（checkout / merge / discard）
+
+2026-12-18 起：在某个回答末尾点「追问」会开一条**追问分支**（宿主原生 fork 出来的子会话，但账号本插件自己的显式标记），分支里的结论可以**并回**主会话上下文，也可以**丢弃**（只改标记、不动会话）。实现：host `checkout.js` / `checkout-routes.js` / `merge-inject.js` + `fork-kind.js`，client `checkout-store.js` / `tail-ask.js` / `pending-row.js` / `fork-kind.js`。
+
+### 领域模型
+
+| 类型 | 判定（优先级从高到低） | 树上表现 | 允许动作 |
+|---|---|---|---|
+| **追问分支（checkout）** | `branches.json` 的 `branches[sessionId]` 存在（**显式标记，权威**） | 正常节点 + 追问摘要徽标；`status !== 'open'` 灰显 | 查看、继续聊、并回、丢弃、重新打开 |
+| **多智能体分叉（subagent）** | 统一门禁 `isSubagentFork(header)` = `header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0`，且**没有** checkout 记录 | 正常节点 + 「多智能体」徽标，**只读** | 仅查看；可见性靠 `reachesVisibleAncestor` 补进 `visible`（带防环） |
+| **原生 / 历史 fork** | 有 `parentSession`（或 `lineage` 有父）但既非 checkout 也非 subagent | 与以前一致 | 与以前一致（＋ / 合并 / 分离 / 删除） |
+| **主会话** | 树根 | 空根节点（`rootKeyOf`） | 全部 |
+
+- **为什么不能只看 `parentSession`**：原生 fork 不写它（见 NATIVE-BASELINE），subagent 也写它，两类会撞；checkout 的权威标记只能是 overlay，`parentSession` / `lineage` 只是兜底。`collect` 每次重算时 `lineage` = `header.parentSession ?? checkout.parentOf(id)`，**没有父就不写**（不再写 `undefined`）。
+- **分支局部节点**：`foldOutline` 折出 `inherited`（继承段）、`rewound`（被 replace 的提问行）、`forkTurn = effectiveForkTurn`。并回面板只列 `!inherited && !rewound` 的轮次；已并回的不可再选，已丢弃的灰显、重新打开后可再选。
+
+### 存储：`branches.json`
+
+`$DSH_HOME/plugins/dsh-chat-tree/branches.json`，与 `shape.json` 同目录。`{version:1, revision, branches:{childId:{parent,cutSeq,cutTurn,question,requestId,questionSent,status:'open'|'merged'|'discarded',createdAt,nodes:{turn:'merged'|'discarded'},history:[…]}}, merges:{mergeId:{branch,target,nodes,text,createdAt,consumedAt,mainSeq}}}`。
+规矩同 shape：容错读（`version !== 1` / 字段缺失 → 当空 + warn，**不覆写**）；`atomicWrite` 落盘；进程内 promise 链串行写（读-改-写不丢补丁）；`apply()` 读一次进内存，写后重载；`requestId` 建索引做幂等；`GC_AFTER_MS = 30 天` 清掉已消费 / 已关闭的旧记录；`markConsumed` 先落盘再注入，落盘失败仍注入 + warn 靠日志对账补。`/outlines` 增量下发 `branches`（本 cwd）与 `merges`（**仅 pending**：`consumedAt == null`）。
+
+### 流程：`POST /checkout`
+
+回答尾部按钮 → 内联输入 → `POST /plugins/dsh-chat-tree/checkout {sessionId, anchorSeq, question, requestId}`。host 步骤：
+
+1. 校验 body（`sessionId` / `anchorSeq` 非负安全整数 / `question` ≤ 8000 / `requestId` ≤ 64）→ `400 checkout/bad-request`。
+2. `requestId` 命中 → `200 {branch, deduped:true}`。
+3. 只读父会话**日志**（不读旁车）：`type==='turn/end' && seq >= anchorSeq` 的第一条 → `atSeq`、`cutTurn`。找不到 → `checkout/anchor-not-found`；`data.reason?.kind !== 'completed'` → `checkout/turn-not-complete`；该轮没有带文本的收尾助手回答 → `checkout/no-answer`；`foldOutline` 后该轮 `rewound` → `checkout/turn-rewound`、`inherited` → `checkout/parent-is-branch`。
+4. 门禁：父是 checkout 分支 → `checkout/parent-is-branch`；`isSubagentFork` → `checkout/parent-is-subagent`；`statusProbe` 不是 `idle`（`unknown` 按在跑，fail-closed）→ `checkout/parent-busy`。
+5. `ctx.sessionController.fork({sessionId, atSeq})`（失败 / 没返回 sessionId → `502 checkout/fork-failed`）。
+6. **先写 overlay**（`questionSent:false`，`revision+1`，同步 `lineage.set`）→ 写失败 `500 checkout/overlay-write-failed`，不删已建出的子会话。
+7. dsh-claude 会话在 **prompt 之前**显式补跑一次 `graft(childId, parent, cutTurn, isBusy)`（`agent/created` 时父还没在 overlay 里，接不上）；`parent-busy` 则 `scheduleGraftRetry`；其余失败只 warn + 返回 `200 + warning:'checkout/graft-skipped'`。
+8. `sessionController.prompt({requestId, sessionId: childId, mode:'queue', content:[{type:'text',text:question}]})` → 成功写 `questionSent:true`；失败仍 `200 + warning:'checkout/prompt-failed'`，客户端给「重发」（`POST /checkout/resend`，同 `requestId` 幂等）。
+9. `200 {branch, warning?}`，**不等回答、不自动切视图**。
+
+### 路由与错误码
+
+新增（全部走 `route()`，鉴权 `connection.requestRejection` fail-closed 503，POST 仅 JSON 且 64 KiB 上限，出错一律 `{error:string}`）：`POST /checkout`、`POST /checkout/resend`、`POST /branch/merge`、`POST /branch/discard`、`POST /branch/reopen`。`/outlines` 不新增 GET，只加 `branches` / `merges` / 每会话 `origin` / `delegationDepth` / `checkout` 字段。
+
+错误码格式恒为 `<域>/<原因>`，域只有 `checkout` / `merge`：`checkout/bad-request(400)`、`/session-not-found(404)`、`/branch-not-found(404)`、`/anchor-not-found(409)`、`/turn-not-complete(409)`、`/turn-rewound(409)`、`/no-answer(409)`、`/parent-is-branch(409)`、`/parent-is-subagent(409)`、`/parent-busy(409)`、`/fork-failed(502)`、`/overlay-write-failed(500)`；`checkout/prompt-failed` / `checkout/graft-skipped` 不报错（200 + warning）。`merge/branch-closed(409)`、`/stale(409)`、`/parent-gone(409)`、`/no-nodes(409)`、`/main-busy(409)`、`/inject-unavailable(503)`。
+
+### 并回（merge）
+
+**唯一路径：延迟注入**（方案 B「立即起一轮让模型消化」已从 MVP 删除；方案 C「合成一条普通用户消息」未经用户确认不得启用）。请求并回时主会话**必须 idle**（`running` / `unknown` → `merge/main-busy`，不写 pending、不排队）；`@deepseek-ai/dsh-llm` 的 `createUserMessage` 不可用 → `503 merge/inject-unavailable`（不写 pending、不排队；peer `^0.2.2-rc.2` 已声明）。
+
+- `POST /branch/merge {branchId, nodes, revision}`：`status !== 'open'` → `merge/branch-closed`；`revision` 不一致 → `merge/stale`；父会话没了 → `merge/parent-gone`；没有可选节点 → `merge/no-nodes`。读子会话日志取选中轮次**最后一条** assistant 文本块拼接（`MERGE_MAX_NODES=20`、`MERGE_MAX_CHARS=24000`、单节点 6000，超出标「（已截断）」；无文本 → `skipped:[{turn,reason:'no-text'}]`）；未选中的局部节点标 `discarded`；选中标 `merged`；写 pending `merges[id]`（含 `text` 快照）。返回 `{branch, merge:{id,pending:true}, skipped}`。
+- 注入发生在主会话**下一次起轮**：`agent/pre-step` waterfall handler 先 `await next()`，非 `enter` 放行；无 pending 零 I/O；按 `sessionIdOf(payload)` 取会话并校验 `merge.target === sessionId`（不等只 warn 不注入）；`createUserMessage({content:[{type:'text',text:merge.text}], source:{kind:'plugin:chat-tree', form:'merge', mergeId}})`，**先 `markConsumed` 落盘再返回** `{...decision, messages:[...injections, ...decision.messages]}`。一步一次消费，同一轮不会重复。
+- **日志是唯一真相**：`/outlines` 顺带扫主会话 `user/message` 的 `source.kind === 'plugin:chat-tree'` 或正文 marker `<!-- chat-tree:merge:<id> -->`，命中就补 `consumedAt` / `mainSeq`。注入前主会话日志零新增；注入后在前端是一条 context / 插件注入行（不是普通用户气泡）；注入前主会话尾部显示前端占位行「⏳ 待注入 · 来自分支「…」· N 个节点」（数据来自 pending，不写日志、不调模型；消费后 pending 从 `/outlines` 消失，占位行自然消失）。
+- 边界：主分支已推进时注入落在当前末尾（文本里带切点 provenance）；分支正在跑只允许并回已完成节点；已并入的节点不可重复并回；并回后分支还能继续聊，可「重新打开」再并回新节点（已并回保留）。注入正文格式与限额见 `merge-inject.js` 的 `buildMergeText`。
+
+### 丢弃（discard）与重新打开
+
+- `POST /branch/discard {branchId, revision}`：`status='discarded'`，所有未标记的局部节点标 `discarded`，`history` 记一笔；**不动会话、不归档、不删日志**。树上分支整体灰显（降低不透明度 + 标题删除线），仍可点开查看。
+- `POST /branch/reopen {branchId, revision}`：`status='open'`，清空 `discarded` 标记（可再选），**保留 `merged` 标记**（不可重复并回）。
+- 与宿主「归档会话」互不调用；已并回且已注入的不能撤销；只有 `consumedAt == null` 的 pending 可撤销（删 pending 记录）。
 
 ## 4. 必须修的两个原生缺陷
 
@@ -745,6 +803,7 @@ schema，别再去动卡片。**字段名两边必须一模一样**。
 提问、回答全没抄到，模型从上一轮接着记。盘上证据是 TEST 桶 `session-054a5154`：继承段只有一条
 turn/start，接着就是 end-seed、`forked`，助手第一句话就是"当前会话里没有前文"。
 修法：切点传 turn/end（`tree.js` 的 `forkCutSeq`），两代都对。
+追问 checkout 的切点由 host 从 `anchorSeq`（回答尾部 `owner.seq`，收尾助手消息 seq）解析成该轮自己的 `turn/end`（`checkout-routes.js`），不信任客户端传的 seq 语义。
 
 顺带一个后果：那条 `forked` 的 turn/end 合出来一个**没有提问的空壳轮**，它在继承段里，于是
 `foldOutline` 算出的岔路点落在它身上（第 N 轮），而模型只记得到 N-1 —— 这就是"树和实际对话对不上"。
@@ -1332,6 +1391,8 @@ dsh 只记 fork 血缘（`parentSession`）。"两条互不相干的对话算同
 > ⚠️ 剪边必须排在**算列之前**，否则剪掉的子树还占着列宽，导轨白白变宽。
 
 ### 合并：两棵树并成一棵
+
+> **树形合并 ≠ 内容并回**：这一节说的「合并」只动 `shape.json`（把两棵树并排挂到同一个空根下），不改任何会话内容；追问分支的「并回」是把选中的分支结论文本在下一次起轮时注入主会话上下文，见「3.5 追问 checkout 与并回」。
 
 分离的逆向操作有两个，走的是**两套存储**，别搞混。
 

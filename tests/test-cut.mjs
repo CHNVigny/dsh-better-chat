@@ -22,6 +22,9 @@
  * @module test-cut
  */
 
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { check, loadClientPure, report } from './test-kit.mjs'
 import { foldOutline, __test } from '../index.js'
 
@@ -138,6 +141,118 @@ console.log('用例 8：大纲盖上目录；Rail 据此分清"没数据"和"数
 	check(tagged.cwd === 'D:\\x' && tagged.sessions === body.sessions, '盖上 cwd，别的字段原样')
 	check(body.cwd === undefined, '不改传入的对象')
 	check(tagOutlines(undefined, 'D:\\x') === undefined, '没有 body 原样返回')
+}
+
+// ===== 第 5 步：checkout 的锚点解析与四种拒绝 =====
+
+console.log('用例 9：checkout 的 anchorSeq 解析成该轮 turn/end；锚点无效 / 轮没答完 / 没回答 / 已撤回都拒绝')
+{
+	const { createCheckout } = await import('../src/host/checkout.js')
+	const { createCheckoutRoutes } = await import('../src/host/checkout-routes.js')
+	const { HttpError } = await import('../src/host/http.js')
+	const lab = mkdtempSync(join(tmpdir(), 'dsh-chat-tree-cut-'))
+	const previous = process.env.DSH_HOME
+	process.env.DSH_HOME = lab
+	try {
+		const makeEvents = (mutate) => {
+			const events = []
+			let seq = 0
+			const push = (type, data, extra = {}) => events.push({ type, seq: ++seq, time: new Date(0).toISOString(), data, ...extra })
+			for (let turn = 1; turn <= 2; turn++) {
+				push('turn/start', { turn })
+				push('user/message', { turn, content: [{ type: 'text', text: `问${turn}` }], source: { kind: 'user' } })
+				push('assistant/message', { turn, message: { role: 'assistant', content: [{ type: 'text', text: `答${turn}` }] } })
+				push('turn/end', { turn, reason: { kind: 'completed' } })
+			}
+			if (mutate) mutate(events, push)
+			return events
+		}
+		const makeRoutes = (events, calls = []) => {
+			const ctx = {
+				logger: { warn: () => {}, info: () => {} },
+				sessionPersistence: {
+					list: async () => [{ header: { id: 'parent', cwd: '/work' } }],
+					open: async () => ({ read: async () => ({ events }), close: async () => {} }),
+				},
+				sessionController: {
+					fork: async (args) => {
+						calls.push(['fork', args])
+						return { sessionId: 'child-1' }
+					},
+					prompt: async (args) => {
+						calls.push(['prompt', args])
+						return {}
+					},
+				},
+				agents: { get: () => undefined },
+			}
+			const checkout = createCheckout({ logger: ctx.logger })
+			return createCheckoutRoutes(ctx, {
+				checkout,
+				logger: ctx.logger,
+				loadLlm: async () => ({ createUserMessage: (input) => ({ id: 'msg-1', ...input, role: 'user' }) }),
+				isClaudeSession: () => false,
+				graft: () => ({ grafted: true }),
+				scheduleGraftRetry: () => {},
+				now: () => '2026-12-18T00:00:00.000Z',
+				newId: () => 'merge-1',
+			})
+		}
+		const expectHttp = async (promise, status, code, message) => {
+			try {
+				await promise
+				check(false, `${message}（应抛 ${status} ${code}）`)
+			} catch (error) {
+				check(error instanceof HttpError, `${message}：抛的是 HttpError`)
+				check(error?.status === status, `${message}：status=${error?.status} 应为 ${status}`)
+				check(error?.message === code, `${message}：code=${error?.message} 应为 ${code}`)
+			}
+		}
+
+		// 锚点落在第 2 轮的提问行（seq 6）→ 切点是这一轮自己的 turn/end（seq 8）
+		{
+			const calls = []
+			const routes = makeRoutes(makeEvents(), calls)
+			const result = await routes.checkout({ sessionId: 'parent', anchorSeq: 6, question: '追问', requestId: 'req-anchor' })
+			check(result?.branch?.id === 'child-1' && result?.branch?.cutSeq === 8, `应返回 cutSeq=8 的新分支，实际 ${JSON.stringify(result?.branch)}`)
+			const fork = calls.find(([kind]) => kind === 'fork')
+			check(fork !== undefined, '该调用 sessionController.fork')
+			check(fork && fork[1].atSeq === 8, `anchorSeq=6 应解析成第 2 轮 turn/end(seq 8)，实际 ${fork && fork[1].atSeq}`)
+			check(fork && fork[1].sessionId === 'parent', 'fork 的父会话是 parent')
+		}
+
+		// 四种拒绝：锚点无效 / 轮没答完 / 没回答 / 已撤回
+		{
+			const routes = makeRoutes(makeEvents())
+			await expectHttp(routes.checkout({ sessionId: 'parent', anchorSeq: 99, question: 'q', requestId: 'req-1' }), 409, 'checkout/anchor-not-found', '锚点之后没有 turn/end')
+		}
+		{
+			const aborted = makeEvents((events) => {
+				events[7].data.reason = { kind: 'aborted' }
+			})
+			const routes = makeRoutes(aborted)
+			await expectHttp(routes.checkout({ sessionId: 'parent', anchorSeq: 6, question: 'q', requestId: 'req-2' }), 409, 'checkout/turn-not-complete', '切点轮没答完')
+		}
+		{
+			const noAnswer = makeEvents((events) => {
+				events[6].data.message.content = []
+			})
+			const routes = makeRoutes(noAnswer)
+			await expectHttp(routes.checkout({ sessionId: 'parent', anchorSeq: 6, question: 'q', requestId: 'req-3' }), 409, 'checkout/no-answer', '切点轮没有回答文本')
+		}
+		{
+			const rewound = makeEvents((events, push) => {
+				events[5].surfaceOp = 'append'
+				push('user/message', { content: [] }, { surfaceOp: { op: 'replace', startSeq: 6, endSeq: 6 } })
+			})
+			const routes = makeRoutes(rewound)
+			await expectHttp(routes.checkout({ sessionId: 'parent', anchorSeq: 6, question: 'q', requestId: 'req-4' }), 409, 'checkout/turn-rewound', '切点轮被撤回')
+		}
+		console.log('  anchorSeq=6 → turn/end 8；anchor-not-found / turn-not-complete / no-answer / turn-rewound 四种拒绝')
+	} finally {
+		process.env.DSH_HOME = previous
+		rmSync(lab, { recursive: true, force: true })
+	}
 }
 
 report()

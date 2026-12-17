@@ -16,6 +16,9 @@
  * @module test-lifecycle
  */
 
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { check, report, loadClient, loadClientPure } from './test-kit.mjs'
 import { __test, Config, SETTINGS_NS, apply as hostApply } from '../index.js'
 
@@ -191,8 +194,12 @@ console.log('用例 1：装上之后该有的都在')
 	host.dispose()
 	check(host.state.routes.size === 0, `停用后还剩 ${host.state.routes.size} 个路由 —— 界面没了但接口还在答`)
 	check(host.state.listeners.length === 0, '停用后还在监听 —— 会继续接管别人的分支或注入并回内容')
+	for (const path of ['/plugins/dsh-chat-tree/checkout', '/plugins/dsh-chat-tree/checkout/resend', '/plugins/dsh-chat-tree/branch/merge', '/plugins/dsh-chat-tree/branch/discard', '/plugins/dsh-chat-tree/branch/reopen']) {
+		check(!host.state.routes.has(path), `停用后新路由还在答：${path}`)
+	}
+	check(!host.state.listeners.some((one) => one.event === 'agent/pre-step'), '停用后 agent/pre-step 监听还在 —— 还会往别的会话里注入并回内容')
 	check(world.namespaces.size === 0, '停用后设置 namespace 没释放 —— 再启用会抛 already registered')
-	console.log('  停用后：路由 0、监听 0、namespace 0')
+	console.log('  停用后：路由 0、监听 0（含 agent/pre-step）、namespace 0')
 }
 
 console.log('用例 2：停用 → 再启用（市场里点两下就会走这条路）')
@@ -278,6 +285,38 @@ console.log('用例 5：停用时，等父会话空闲的补接定时器也要�
 	check(leaked === 0, `停用后还剩 ${leaked} 个补接定时器 —— 它们会活过插件，去写已经不归我们管的旁车`)
 	world.namespaces.clear()
 	console.log('  排了 2 个补接，停用后一个不剩')
+}
+
+console.log('用例 5b：装上 / 停用都不写 branches.json；停用后再启用照样能挂')
+{
+	const dir = mkdtempSync(join(tmpdir(), 'dsh-chat-tree-life-'))
+	const previous = process.env.DSH_HOME
+	process.env.DSH_HOME = dir
+	try {
+		const host = fakeHost(world)
+		hostApply(host.ctx)
+		const file = join(dir, 'dsh-chat-tree', 'branches.json')
+		check(!existsSync(file), '插件一装上就写了 branches.json —— 空账本不该落盘')
+		host.dispose()
+		check(!existsSync(file), '插件停用时写了 branches.json')
+		check(world.namespaces.size === 0, '停用后 namespace 没释放')
+		const again = fakeHost(world)
+		let failure
+		try {
+			again.ctx.sessionController = { fork: async () => ({ sessionId: 'x' }), prompt: async () => ({}) }
+			hostApply(again.ctx)
+		} catch (error) {
+			failure = error
+		}
+		check(failure === undefined, `停用后重启抛了：${failure && failure.message}`)
+		check(again.state.routes.size === 9, `停用后再启用只挂了 ${again.state.routes.size} 个路由`)
+		again.dispose()
+		world.namespaces.clear()
+		console.log('  空装载不落盘；停用后无残留；再启用 9 条路由全回来')
+	} finally {
+		process.env.DSH_HOME = previous
+		rmSync(dir, { recursive: true, force: true })
+	}
 }
 
 // ===== 第 4 步：dsh 0.2（桌面版）的宿主 =====

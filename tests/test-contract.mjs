@@ -76,19 +76,45 @@ console.log('用例 4：每个字段都标了 volatile —— 0.2 宿主只把 v
 // ===== 第 2 步：路由 =====
 console.log('用例 5：路由 —— index.js 开的路径和浏览器半调的是同一组')
 {
-	const hostRoutes = new Set([...read('index.js').matchAll(/route\(ctx,\s*'(\/[\w-]+)'/g)].map((one) => one[1]))
+	const hostRoutes = new Set([...read('index.js').matchAll(/route\(ctx,\s*'(\/[\w/-]+)'/g)].map((one) => one[1]))
 	const clientRoutes = new Set()
 	for (const name of readdirSync(new URL('../src/client/', import.meta.url))) {
 		const source = read(`src/client/${name}`)
-		for (const one of source.matchAll(/(?:getJson|postJson)\(\s*'(\/[\w-]+)'/g)) clientRoutes.add(one[1])
-		for (const one of source.matchAll(/\$\{API\}(\/[\w-]+)/g)) clientRoutes.add(one[1])
+		for (const one of source.matchAll(/(?:getJson|postJson)\(\s*'(\/[\w/-]+)'/g)) clientRoutes.add(one[1])
+		for (const one of source.matchAll(/\$\{API\}(\/[\w/-]+)/g)) clientRoutes.add(one[1])
 	}
 	const onlyHost = [...hostRoutes].filter((path) => !clientRoutes.has(path))
 	const onlyClient = [...clientRoutes].filter((path) => !hostRoutes.has(path))
 	check(hostRoutes.size >= 4, `index.js 里只扫到 ${hostRoutes.size} 条 route() —— 正则没对上写法？`)
 	check(onlyHost.length === 0, `host 开了但浏览器没人调：${onlyHost.join(', ')}`)
 	check(onlyClient.length === 0, `浏览器在调但 host 没开：${onlyClient.join(', ')} —— index.js 里加一条 route(ctx, …)`)
+	const expected = ['/branch/discard', '/branch/merge', '/branch/reopen', '/checkout', '/checkout/resend', '/icon', '/labels', '/outlines', '/shape']
+	check(JSON.stringify([...hostRoutes].sort()) === JSON.stringify(expected), `route() 路径清单变了：${[...hostRoutes].sort().join(' ')}（应含 checkout 四条分支写接口 + 五条旧路由）`)
 	console.log(`  ${[...hostRoutes].sort().join(' ')}`)
+}
+
+console.log('用例 5b：/outlines 的增量字段（branches / merges / revision）与错误码格式')
+{
+	const meta = __test.outlinesMeta(
+		{ read: () => ({ revision: 3, branches: { b1: { parent: 'p', status: 'open' } }, merges: { m1: { target: 'p', consumedAt: null }, m2: { target: 'p', consumedAt: '2026-12-18T00:00:00Z' } } }) },
+		[{ id: 'p' }, { id: 'b1' }],
+	)
+	check(meta.revision === 3, `revision 要透出账本当前值，实际 ${meta.revision}`)
+	check(Array.isArray(meta.branches) && meta.branches.length === 1 && meta.branches[0].id === 'b1' && meta.branches[0].parent === 'p', `branches 要是带 id 的数组：${JSON.stringify(meta.branches)}`)
+	check(Array.isArray(meta.merges) && meta.merges.length === 1 && meta.merges[0].id === 'm1', `merges 只带 pending（consumedAt 为空）且带 id：${JSON.stringify(meta.merges)}`)
+	const empty = __test.outlinesMeta(undefined, [])
+	check(empty.revision === 0 && Array.isArray(empty.branches) && empty.branches.length === 0 && Array.isArray(empty.merges) && empty.merges.length === 0, `没有账本时增量字段也要是空壳：${JSON.stringify(empty)}`)
+	// 错误体里的字符串就是错误码（设计稿 §4.4）：`<域>/<原因>`，域只有 checkout / merge
+	const routeSource = read('src/host/checkout-routes.js')
+	const codes = new Set()
+	for (const match of routeSource.matchAll(/new HttpError\(\d+,\s*'([^']+)'/g)) codes.add(match[1])
+	for (const match of routeSource.matchAll(/warning\s*=\s*'([^']+)'/g)) codes.add(match[1])
+	const badCodes = [...codes].filter((code) => !/^(?:checkout|merge)\/[a-z][a-z-]*$/.test(code))
+	check(badCodes.length === 0, `错误码格式不对（应为 checkout/… 或 merge/…）：${badCodes.join(', ')}`)
+	for (const need of ['checkout/bad-request', 'checkout/anchor-not-found', 'checkout/turn-not-complete', 'checkout/no-answer', 'checkout/turn-rewound', 'checkout/parent-is-branch', 'checkout/parent-is-subagent', 'checkout/parent-busy', 'checkout/graft-skipped', 'merge/inject-unavailable', 'merge/branch-closed', 'merge/stale', 'merge/main-busy']) {
+		check(codes.has(need), `checkout-routes.js 里少了错误码 ${need}`)
+	}
+	console.log(`  revision/branches/merges 形状 + ${codes.size} 个错误码格式一致`)
 }
 
 // ===== 第 3 步：身份 =====
@@ -97,6 +123,7 @@ console.log('用例 6：SETTINGS_NS = cordis entry id = npm 包名，三处一�
 	const pkg = JSON.parse(read('package.json'))
 	const patch = read('cordis.patch.yml')
 	const id = /^\s*-\s*id:\s*(\S+)/m.exec(patch)
+	check(HOST_NS === 'dsh-chat-tree', `SETTINGS_NS 改了：${HOST_NS}（拆路由与配置会全断）`)
 	check(HOST_NS === pure.SETTINGS_NS, `host SETTINGS_NS=${HOST_NS}，浏览器 SETTINGS_NS=${pure.SETTINGS_NS}`)
 	check(id !== null && id[1] === HOST_NS, `cordis.patch.yml 的 insert id 是 ${id && id[1]}，该是 ${HOST_NS}`)
 	check(pkg.name === HOST_NS, `package.json name=${pkg.name}，该是 ${HOST_NS}（0.2 宿主按 entry id 找设置表单）`)
