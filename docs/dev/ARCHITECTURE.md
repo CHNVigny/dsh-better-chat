@@ -52,6 +52,7 @@ npm test          # 先构建再跑十个测试脚本
 | `collect.js` | 组装 `/outlines` 的响应体 | |
 | `checkout.js` | 追问分支 / 并回的账本 `branches.json`（原子写、串行、revision CAS、GC） | `shape.json` 一字不动；写操作一律走它的 promise 链 |
 | `fork-kind.js` | 分叉种类：唯一一处认子代理 fork 的判据（`origin === 'subagent'` / `delegationDepth > 0`） | 别在别处再写一份判据 |
+| `merge-inject.js` | 并回内容注入（`agent/pre-step`，一次性消费）、文本组装/限额/提取、日志对账 | 只用延迟注入；`dsh-llm` 懒加载 + 缓存；不自行降级成普通用户消息 |
 | `http.js` | 路由外壳 + 信任围栏 | 加路由走 `route()`，别自己 `webServer.register`（那样就绕过了鉴权）|
 
 ### 浏览器半（`src/client/`）

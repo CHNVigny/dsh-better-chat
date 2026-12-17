@@ -71,5 +71,8 @@
   },
   "dependencies": {
     "schemastery": "^3.18.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "^0.2.2-rc.2"
   }
 }
