@@ -168,4 +168,85 @@ console.log('用例 6：askErrorText 错误码 → 人话')
 	check(askErrorText(null) !== '', '空错误也有兜底文案')
 }
 
+console.log('用例 7：AskTail —— 追问没发出去时保留输入并给重发按钮')
+{
+	const normal = outline({ main: { turns: [{ turn: 1, seq: 10, closingSeq: 10, done: true, inherited: false, prompt: '问' }] } })
+	const openAsk = (card) => {
+		const ask = card.find((el) => el.tag === 'span' && el.props.role === 'button' && textOf(el) === '追问')
+		card.fire(ask, 'onClick', { stopPropagation() {} })
+	}
+	const typeAsk = (card, value) => {
+		const input = card.find((el) => el.props['data-dsh-chat-tree-ask-input'] === '1')
+		card.fire(input, 'onChange', { target: { value } })
+	}
+	const click = (card, label) => {
+		const el = card.find((candidate) => candidate.props.role === 'button' && textOf(candidate) === label)
+		check(el !== undefined, `找到按钮「${label}」`)
+		card.fire(el, 'onClick', { stopPropagation() {} })
+	}
+	const inputValue = (card) => {
+		const input = card.find((el) => el.props['data-dsh-chat-tree-ask-input'] === '1')
+		return input === undefined ? undefined : input.props.value
+	}
+
+	// 路径 1：200 + warning prompt-failed → 保留输入与 requestId，点「重发」调 resend，成功后收起
+	checkoutStore.reset()
+	checkoutStore.publish(normal, '/x')
+	const calls = []
+	const api = {
+		async checkout(body) {
+			calls.push(['checkout', body])
+			return { branch: { id: 'co-fail', questionSent: false }, warning: 'checkout/prompt-failed' }
+		},
+		async resend(body) {
+			calls.push(['resend', body])
+			return { branch: { id: 'co-fail', questionSent: true } }
+		},
+		open: () => {},
+	}
+	const card = mount(h(AskTail, { sessionId: 'main', api, turn: turnLoc(1), seq: 10 }))
+	openAsk(card)
+	typeAsk(card, '追问内容')
+	click(card, '发送追问')
+	await tick(10)
+	check(allText(card).includes('分支已建，追问未发出'), 'prompt 失败给出明确提示')
+	check(inputValue(card) === '追问内容', 'prompt 失败保留输入内容')
+	const rid = calls[0][1].requestId
+	check(typeof rid === 'string' && rid.length > 0 && inputValue(card) === '追问内容', '保留同一个 requestId 与原输入')
+	click(card, '重发')
+	await tick(10)
+	check(calls.length === 2 && calls[1][0] === 'resend', '点重发调用的是 resend 而不是再次 checkout')
+	check(calls[1][1].branchId === 'co-fail' && calls[1][1].requestId === rid, '重发带上 branchId 与同一个 requestId')
+	check(card.find((el) => el.props['data-dsh-chat-tree-ask-input'] === '1') === undefined, '重发成功后收起输入框')
+	card.unmount()
+
+	// 路径 2：deduped 且 branch.questionSent === false → 同样算失败，不能静默当成功
+	checkoutStore.publish(normal, '/x')
+	let resendCalls = 0
+	const dedupedApi = {
+		async checkout() {
+			return { branch: { id: 'co-dedup', questionSent: false }, deduped: true }
+		},
+		async resend() {
+			resendCalls += 1
+			throw new Error('merge/inject-unavailable')
+		},
+		open: () => {},
+	}
+	const dedupCard = mount(h(AskTail, { sessionId: 'main', api: dedupedApi, turn: turnLoc(1), seq: 10 }))
+	openAsk(dedupCard)
+	typeAsk(dedupCard, '幂等重试的问题')
+	click(dedupCard, '发送追问')
+	await tick(10)
+	check(allText(dedupCard).includes('分支已建，追问未发出'), 'deduped 且 questionSent=false 也提示未发出')
+	check(inputValue(dedupCard) === '幂等重试的问题', 'deduped 失败也保留输入')
+	click(dedupCard, '重发')
+	await tick(10)
+	check(resendCalls === 1, 'deduped 后点重发调用 resend')
+	check(allText(dedupCard).includes('merge/inject-unavailable'), 'resend 失败展示错误原因')
+	check(inputValue(dedupCard) === '幂等重试的问题', 'resend 失败仍保留输入')
+	check(dedupCard.find((el) => el.props.role === 'button' && textOf(el) === '重发') !== undefined, 'resend 失败后仍可再次点重发')
+	dedupCard.unmount()
+}
+
 report()

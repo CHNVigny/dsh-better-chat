@@ -7203,6 +7203,7 @@ window.__ModuleLoader__.load({
 			const [busy, setBusy] = react.useState(false)
 			const [error, setError] = react.useState(null)
 			const [requestId, setRequestId] = react.useState(null)
+			const [failedBranchId, setFailedBranchId] = react.useState(null)
 			const [listOpen, setListOpen] = react.useState(false)
 
 			const outlines = snapshot.outlines
@@ -7230,17 +7231,22 @@ window.__ModuleLoader__.load({
 				setOpen(false)
 				setError(null)
 				setRequestId(null)
+				setFailedBranchId(null)
 				setBusy(false)
 				setListOpen(false)
 			}, [props.seq, sessionId])
 
 			if (hidden && pending.length === 0) return null
 
+			const promptFailed = (result) =>
+				result?.warning === 'checkout/prompt-failed' || result?.branch?.questionSent === false
+
 			const submit = async () => {
 				const question = draft.trim()
 				if (question === '' || busy) return
 				const rid = requestId || newRequestId()
 				setRequestId(rid)
+				setFailedBranchId(null)
 				setBusy(true)
 				setError(null)
 				const api = props.api || {}
@@ -7250,13 +7256,48 @@ window.__ModuleLoader__.load({
 					return
 				}
 				try {
-					await api.checkout({ sessionId, anchorSeq: props.seq, question, requestId: rid })
+					const result = await api.checkout({ sessionId, anchorSeq: props.seq, question, requestId: rid })
 					setBusy(false)
+					if (promptFailed(result)) {
+						// 分支已经建好了，只是追问没发出去：留着输入和同一个 requestId，
+						// 给一个「重发」按钮，别再走一次 checkout（那只会幂等命中旧分支）
+						setFailedBranchId(typeof result?.branch?.id === 'string' ? result.branch.id : null)
+						setError('分支已建，追问未发出')
+						return
+					}
 					setDraft('')
 					setOpen(false)
 					setRequestId(null)
+					setFailedBranchId(null)
 				} catch (failure) {
 					// 失败保留输入和 requestId：点「重试」用的是同一个 id，宿主那边幂等
+					await Promise.resolve()
+					setBusy(false)
+					setError(askErrorText(failure))
+				}
+			}
+
+			const resend = async () => {
+				if (failedBranchId === null || requestId === null || busy) return
+				const api = props.api || {}
+				if (typeof api.resend !== 'function') {
+					setError('重发接口不可用')
+					return
+				}
+				setBusy(true)
+				setError(null)
+				try {
+					const result = await api.resend({ branchId: failedBranchId, requestId })
+					setBusy(false)
+					if (promptFailed(result)) {
+						setError('分支已建，追问未发出')
+						return
+					}
+					setDraft('')
+					setOpen(false)
+					setRequestId(null)
+					setFailedBranchId(null)
+				} catch (failure) {
 					await Promise.resolve()
 					setBusy(false)
 					setError(askErrorText(failure))
@@ -7267,6 +7308,7 @@ window.__ModuleLoader__.load({
 				setOpen(false)
 				setError(null)
 				setRequestId(null)
+				setFailedBranchId(null)
 				setDraft('')
 			}
 
@@ -7345,6 +7387,7 @@ window.__ModuleLoader__.load({
 								onChange: (event) => {
 									setDraft(String((event && event.target && event.target.value) || ''))
 									setRequestId(null)
+									setFailedBranchId(null)
 								},
 								onKeyDown: (event) => {
 									if (event === null || event === undefined) return
@@ -7356,7 +7399,8 @@ window.__ModuleLoader__.load({
 									}
 									if (event.key === 'Enter' && event.shiftKey !== true) {
 										if (typeof event.preventDefault === 'function') event.preventDefault()
-										submit()
+										if (failedBranchId !== null) resend()
+										else submit()
 									}
 								},
 							}),
@@ -7372,8 +7416,13 @@ window.__ModuleLoader__.load({
 										padding: '0 9px', borderRadius: '4px', border: `1px solid ${C.accent}`,
 										color: busy ? C.muted : C.accent, opacity: busy ? 0.5 : 1,
 									}, TAPPABLE),
-									onClick: (event) => { event.stopPropagation(); if (!busy) submit() },
-								}, busy ? '追问中…' : (requestId ? '重试' : '发送追问')),
+									onClick: (event) => {
+										event.stopPropagation()
+										if (busy) return
+										if (failedBranchId !== null) resend()
+										else submit()
+									},
+								}, failedBranchId !== null ? (busy ? '重发中…' : '重发') : (busy ? '追问中…' : (requestId ? '重试' : '发送追问'))),
 								error === null
 									? null
 									: h('span', {
