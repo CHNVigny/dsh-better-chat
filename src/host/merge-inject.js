@@ -130,13 +130,26 @@ export function buildMergeText(branch, selectedTurns, options = {}) {
  */
 export function extractTurnConclusion(events, turn) {
 	if (!Array.isArray(events)) return undefined
+	let currentTurn
 	let last
+	let completed = false
 	for (const event of events) {
-		if (!event || event.type !== 'assistant/message') continue
-		const eventTurn = event.data?.turn ?? event.turn
-		if (eventTurn === turn) last = event
+		if (!event) continue
+		const explicitTurn = event.data?.turn ?? event.turn
+		if (event.type === 'turn/start') {
+			if (explicitTurn !== undefined) currentTurn = explicitTurn
+			continue
+		}
+		const eventTurn = explicitTurn ?? currentTurn
+		if (event.type === 'assistant/message') {
+			if (eventTurn === turn) last = event
+		} else if (event.type === 'turn/end') {
+			// 只认 completed：aborted/error/interrupted 都是半截答案，0.2 宿主 fork 补的
+			// forked 合成 turn/end 也一样不算答完（轮廓里 done 的判定同此）。
+			if (eventTurn === turn) completed = event.data?.reason?.kind === 'completed'
+		}
 	}
-	if (last === undefined) return undefined
+	if (last === undefined || !completed) return undefined
 	const content = last.data?.message?.content ?? last.data?.content
 	if (!Array.isArray(content)) return undefined
 	const pieces = []

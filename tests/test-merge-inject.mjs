@@ -72,14 +72,35 @@ try {
 	const evs = [
 		{ type: 'assistant/message', seq: 1, data: { turn: 2, message: { content: [{ type: 'text', text: '旧答案' }] } } },
 		{ type: 'assistant/message', seq: 2, data: { turn: 2, message: { content: [{ type: 'thinking', text: '想' }, { type: 'text', text: '最终' }, { type: 'text', text: '答案' }] } } },
-		{ type: 'assistant/message', seq: 3, data: { turn: 3, content: [{ type: 'text', text: '第三轮' }] } },
-		{ type: 'assistant/message', seq: 4, data: { turn: 4, message: { content: [{ type: 'tool_use', id: 't' }] } } },
+		{ type: 'turn/end', seq: 3, data: { turn: 2, reason: { kind: 'completed' } } },
+		{ type: 'assistant/message', seq: 4, data: { turn: 3, content: [{ type: 'text', text: '第三轮' }] } },
+		{ type: 'turn/end', seq: 5, data: { turn: 3, reason: { kind: 'completed' } } },
+		{ type: 'assistant/message', seq: 6, data: { turn: 4, message: { content: [{ type: 'tool_use', id: 't' }] } } },
+		{ type: 'turn/end', seq: 7, data: { turn: 4, reason: { kind: 'completed' } } },
 	]
 	check(extractTurnConclusion(evs, 2) === '最终\n答案', '取该轮最后一条助手消息的 text 块拼接')
 	check(extractTurnConclusion(evs, 3) === '第三轮', '兼容 data.content 形状')
 	check(extractTurnConclusion(evs, 4) === undefined, '没有文本块返回 undefined')
 	check(extractTurnConclusion(evs, 9) === undefined, '没有该轮返回 undefined')
 	check(extractTurnConclusion(null, 2) === undefined, 'events 不是数组时安全返回')
+	const withoutEnd = evs.filter((event) => !(event.type === 'turn/end' && event.data.turn === 3))
+	check(extractTurnConclusion(withoutEnd, 3) === undefined, '没有 turn/end 时不提取（还在跑/截断）')
+	const aborted = [
+		{ type: 'assistant/message', seq: 1, data: { turn: 5, message: { content: [{ type: 'text', text: '半截答案' }] } } },
+		{ type: 'turn/end', seq: 2, data: { turn: 5, reason: { kind: 'aborted' } } },
+	]
+	check(extractTurnConclusion(aborted, 5) === undefined, 'turn/end 不是 completed 时不提取（中止/出错/打断）')
+	const forked = [
+		{ type: 'assistant/message', seq: 1, data: { turn: 6, message: { content: [{ type: 'text', text: '抄来的' }] } } },
+		{ type: 'turn/end', seq: 2, data: { turn: 6, reason: { kind: 'forked' } } },
+	]
+	check(extractTurnConclusion(forked, 6) === undefined, '0.2 合成的 forked turn/end 也不提取')
+	const implied = [
+		{ type: 'turn/start', seq: 1, data: { turn: 7 } },
+		{ type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: '无 turn 字段' }] } } },
+		{ type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } },
+	]
+	check(extractTurnConclusion(implied, 7) === '无 turn 字段', '事件缺 turn 字段时按 turn/start 上下文归属')
 	check(sessionIdOf({ agent: { session: { id: 's1' } } }) === 's1', 'sessionIdOf 优先 agent.session.id')
 	check(sessionIdOf({ agent: { id: 's2' } }) === 's2', 'sessionIdOf 回退 agent.id')
 	check(sessionIdOf({}) === undefined, 'sessionIdOf 认不出时返回 undefined')
