@@ -78,7 +78,9 @@ export const __test = {
 export function apply(ctx) {
 	// 追问分支账本：`$DSH_HOME/dsh-chat-tree/branches.json`（设计稿 §3.1）。
 	// 只装 host 半会用到的部分；读失败按空账本，写失败交给路由回 500。
-	const checkout = createCheckout(ctx)
+	// ⚠️ 只传普通对象。别把 cordis 的 ctx 整个当 options 传进去：ctx 是 Proxy，
+	//    读它没声明过的属性（比如 options.file）会当场抛 `without inject`，插件直接起不来。
+	const checkout = createCheckout({ logger: ctx.logger })
 	const routes = createCheckoutRoutes(ctx, { checkout, logger: ctx.logger })
 	// 并回注入的收尾器：宿主 `agent/pre-step` 里挂门控（设计稿 §5.2）。
 	registerMergeInject(ctx, { checkout, logger: ctx.logger })

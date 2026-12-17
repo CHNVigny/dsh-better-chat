@@ -83,8 +83,17 @@ function fakeHost(world, generation = 1) {
 		},
 	}
 
+	// cordis 的 ctx 是 Proxy：读一个没在 inject 里声明过的属性会当场抛
+	// `cannot get property "…" without inject`（2026-12-18 隔离实例上踩过）。
+	const strictCtx = new Proxy(ctx, {
+		get(target, prop) {
+			if (typeof prop === 'string' && !(prop in target)) throw new Error(`cannot get property "${prop}" without inject`)
+			return target[prop]
+		},
+	})
+
 	return {
-		ctx,
+		ctx: strictCtx,
 		state,
 		dispose: () => {
 			// 后登记的先收，和 cordis 的拆解顺序一致
