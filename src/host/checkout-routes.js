@@ -50,11 +50,11 @@ async function readEvents(ctx, sessionId) {
 	}
 }
 
-/** 分支局部轮次号：非继承、未撤回。 */
+/** 分支局部可并回轮次号：非继承、未撤回、且 `turn/end` reason 为 completed。 */
 function localTurnsOf(events) {
 	const outline = foldOutline(events)
 	return outline.turns
-		.filter((entry) => entry !== null && entry.inherited !== true && entry.rewound !== true && Number.isSafeInteger(entry.turn))
+		.filter((entry) => entry !== null && entry.inherited !== true && entry.rewound !== true && entry.done === true && Number.isSafeInteger(entry.turn))
 		.map((entry) => entry.turn)
 }
 

@@ -335,6 +335,49 @@ try {
 		check(checkout.getBranch('child-1')?.status === 'open', 'inject-unavailable 不改分支状态')
 	}
 
+	// B4：运行中/中止的局部轮次不是可并回节点，也不能被标成 discarded
+	{
+		const mixed = [
+			...turnsEvents(1, { seedUpTo: 2 }).events,
+			{ type: 'turn/start', seq: 14, data: { turn: 4 } },
+			{ type: 'user/message', seq: 15, data: { turn: 4, content: [{ type: 'text', text: '问4' }] } },
+			{ type: 'assistant/message', seq: 16, data: { turn: 4, message: { role: 'assistant', content: [{ type: 'text', text: '半截回答4' }] } } },
+			{ type: 'turn/start', seq: 17, data: { turn: 5 } },
+			{ type: 'user/message', seq: 18, data: { turn: 5, content: [{ type: 'text', text: '问5' }] } },
+			{ type: 'assistant/message', seq: 19, data: { turn: 5, message: { role: 'assistant', content: [{ type: 'text', text: '中止回答5' }] } } },
+			{ type: 'turn/end', seq: 20, data: { turn: 5, reason: { kind: 'aborted' } } },
+		]
+		const host = makeHost({ eventsFor: { parent: parent.events, 'child-1': mixed } })
+		const { checkout, routes } = setup(host)
+		await routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: 'q', requestId: 'req-unfinished' })
+		const merged = await routes.mergeBranch({ branchId: 'child-1', nodes: [3, 4, 5], revision: checkout.read().revision })
+		check(merged.branch?.nodes?.['3'] === 'merged', '已完成局部轮次正常并回')
+		check(merged.branch?.nodes?.['4'] === undefined && merged.branch?.nodes?.['5'] === undefined, '运行中与中止轮次不会被标 merged/discarded')
+		check(merged.merge?.pending === true, '只并回已完成节点')
+	}
+	{
+		const onlyUnfinished = [
+			...turnsEvents(2).events,
+			{ type: 'session/end-seed', seq: 9, data: { inherited: true } },
+			{ type: 'turn/start', seq: 10, data: { turn: 3 } },
+			{ type: 'user/message', seq: 11, data: { turn: 3, content: [{ type: 'text', text: '问3' }] } },
+			{ type: 'assistant/message', seq: 12, data: { turn: 3, message: { role: 'assistant', content: [{ type: 'text', text: '半截3' }] } } },
+			{ type: 'turn/start', seq: 13, data: { turn: 4 } },
+			{ type: 'user/message', seq: 14, data: { turn: 4, content: [{ type: 'text', text: '问4' }] } },
+			{ type: 'assistant/message', seq: 15, data: { turn: 4, message: { role: 'assistant', content: [{ type: 'text', text: '中止4' }] } } },
+			{ type: 'turn/end', seq: 16, data: { turn: 4, reason: { kind: 'aborted' } } },
+		]
+		const host = makeHost({ eventsFor: { parent: parent.events, 'child-1': onlyUnfinished } })
+		const { checkout, routes } = setup(host)
+		await routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: 'q', requestId: 'req-none' })
+		await expectHttp(routes.mergeBranch({ branchId: 'child-1', nodes: [3, 4], revision: checkout.read().revision }), 409, 'merge/no-nodes', '只有未完成轮次时没有可并回节点')
+		check(checkout.getBranch('child-1')?.status === 'open' && Object.keys(checkout.getBranch('child-1')?.nodes || {}).length === 0, 'no-nodes 失败不改分支节点')
+		const discarded = await routes.discardBranch({ branchId: 'child-1', revision: checkout.read().revision })
+		check(discarded.branch?.status === 'discarded', 'discard 仍能关闭分支')
+		check(Object.keys(discarded.branch?.nodes || {}).length === 0, '丢弃不把运行中/中止轮次标 discarded')
+		check(JSON.stringify(discarded.branch?.history?.at(-1)?.nodes) === '[]', 'discard history 也不含未完成轮次')
+	}
+
 	console.log('✓ test-checkout-routes.mjs：路由门禁、graft 时序、merge/discard/reopen 均符合预期')
 } finally {
 	rmSync(lab, { recursive: true, force: true })
