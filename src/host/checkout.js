@@ -253,7 +253,9 @@ export function createCheckout(options) {
 		},
 
 		/**
-		 * 标记一批 merge 已被 pre-step 注入。
+		 * 标记一批 merge 已被 pre-step 注入（也可只回填 `mainSeq`）。
+		 *
+		 * 已消费但 `mainSeq` 还空着时，下一次带 `mainSeq` 的调用把 seq 补上（日志对账用）。
 		 * **落盘失败只 warn 不抛**：注入已经发生了，内存里也要认成已消费，避免同一进程重复注入；
 		 * 落盘没跟上的由日志对账（T4）补回来。
 		 * @param mergeIds - merge id 列表
@@ -269,10 +271,15 @@ export function createCheckout(options) {
 				let changed = false
 				for (const id of ids) {
 					const merge = draft.merges[id]
-					if (merge === undefined || merge.consumedAt != null) continue
-					merge.consumedAt = at
-					if (mainSeq !== undefined) merge.mainSeq = mainSeq
-					changed = true
+					if (merge === undefined) continue
+					if (merge.consumedAt == null) {
+						merge.consumedAt = at
+						changed = true
+					}
+					if (mainSeq !== undefined && merge.mainSeq == null) {
+						merge.mainSeq = mainSeq
+						changed = true
+					}
 				}
 				if (!changed) return true
 				draft.version = CHECKOUT_VERSION

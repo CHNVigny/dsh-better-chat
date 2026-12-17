@@ -143,6 +143,14 @@ try {
 	check(subject.pendingMergesFor('parent-2').length === 0 && subject.getMerge('m2') === undefined, 'removePendingMerge 删掉未消费记录')
 	await subject.removePendingMerge('m1')
 	check(subject.getMerge('m1') !== undefined, 'removePendingMerge 不动已消费记录')
+	// 已消费但 mainSeq 还空着：对账时回填，consumedAt 不变
+	await subject.addMerge(mergeOf('m3', { branch: 'm-child', target: 'parent-1' }))
+	await subject.markConsumed(['m3'])
+	const firstAt = subject.getMerge('m3').consumedAt
+	check(firstAt !== null && subject.getMerge('m3').mainSeq === null, '不带 mainSeq 消费时 mainSeq 仍为 null')
+	await subject.markConsumed(['m3'], 88)
+	check(subject.getMerge('m3').mainSeq === 88, '再次 markConsumed 回填 mainSeq')
+	check(subject.getMerge('m3').consumedAt === firstAt, '回填 mainSeq 不改 consumedAt')
 
 	// 7. markConsumed 落盘失败只 warn 不抛，内存仍认已消费
 	// 用正常账本 + 把文件换成目录来制造落盘失败
