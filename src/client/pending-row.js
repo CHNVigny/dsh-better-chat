@@ -14,19 +14,54 @@ import { branchesList, mergesList } from './checkout-store.js'
 export const QUESTION_PREVIEW = 24
 
 /**
+ * 从槽位 owner 里取数字轮次。真实宿主的 `owner.turn` 是 `TurnLocation` 对象
+ * （`{turn: number, start, end, status, steps, data}`），不是数字；只在拿不到
+ * `owner.seq` 或兼容旧测试时作退路。
+ * @param owner - 槽位 owner
+ * @returns 数字轮次或 undefined
+ */
+export function ownerTurnNumber(owner) {
+	if (owner === null || typeof owner !== 'object') return undefined
+	const turn = owner.turn
+	if (typeof turn === 'number') return turn
+	if (turn !== null && typeof turn === 'object' && typeof turn.turn === 'number') return turn.turn
+	return undefined
+}
+
+/**
+ * 找到 owner 指向的大纲轮次。优先用 `owner.seq` 对 `closingSeq`（设计稿 §7.1：
+ * 只用 `owner.seq`；它是收尾助手消息的 seq），找不到再用数字轮次兜底。
+ * @param session - 大纲里的会话记录
+ * @param owner - 槽位 owner
+ * @returns 轮次条目或 undefined
+ */
+export function turnOfOwner(session, owner) {
+	if (session === null || typeof session !== 'object' || owner === null || typeof owner !== 'object') return undefined
+	const turns = Array.isArray(session.turns) ? session.turns : []
+	if (typeof owner.seq === 'number') {
+		const bySeq = turns.find((entry) => entry !== null && typeof entry === 'object' && entry.closingSeq === owner.seq)
+		if (bySeq !== undefined) return bySeq
+	}
+	const turn = ownerTurnNumber(owner)
+	if (turn === undefined) return undefined
+	return turns.find((entry) => entry !== null && typeof entry === 'object' && entry.turn === turn)
+}
+
+/**
  * 这一轮是不是 `owner` 指向的那个"最后一个已完成轮"。
  *
- * owner 来自宿主 `conversation.chat.turnTail`：`{turn, seq, openFile}`（0.2 宿主
- * TurnTailNodeView.tsx 里 `turn` 是数字轮次、`seq` 是收尾助手消息 seq）。
- * 优先比 turn；拿不到 turn 时退回比 `closingSeq`（foldOutline 记的收尾助手消息 seq）。
+ * owner 来自宿主 `conversation.chat.turnTail`：`{turn: TurnLocation, seq, openFile}`。
+ * 优先用 `owner.seq` 比 `closingSeq`（foldOutline 记的收尾助手消息 seq），
+ * 拿不到时退回 `owner.turn?.turn`（或旧测试的直接数字）。
  * @param entry - 大纲里的一轮
  * @param owner - 槽位 owner
  * @returns 命中 true
  */
 export function ownsLastTurn(entry, owner) {
 	if (entry === null || typeof entry !== 'object' || owner === null || typeof owner !== 'object') return false
-	if (typeof owner.turn === 'number') return owner.turn === entry.turn
-	if (typeof owner.seq === 'number' && typeof entry.closingSeq === 'number') return owner.seq === entry.closingSeq
+	if (typeof owner.seq === 'number' && typeof entry.closingSeq === 'number' && owner.seq === entry.closingSeq) return true
+	const turn = ownerTurnNumber(owner)
+	if (turn !== undefined) return turn === entry.turn
 	return false
 }
 

@@ -2,7 +2,7 @@
  * dsh-chat-tree —— 尾部追问入口与待注入占位行。
  *
  * 覆盖：
- *   · ownsLastTurn：owner.turn 优先，拿不到数字 turn 时退回 closingSeq
+ *   · ownsLastTurn：owner.seq 对 closingSeq 优先，owner.turn 是 TurnLocation 对象时兜底
  *   · pendingRowsFor：只对目标会话的最后已完成轮、空闲、非 checkout 分支显示；已消费的 merge 不显示
  *   · pendingText：来源分支追问摘要截断 + 节点数
  *   · PendingRow / AskTail 组件：占位行文案与展开预览、追问入口在分支/子代理会话上隐藏
@@ -18,6 +18,8 @@ const pure = await loadClientPure()
 const { ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText, checkoutStore } = pure
 
 const textOf = (el) => (el && typeof el.textContent === 'string' ? el.textContent : '')
+/** 真实宿主的 TurnLocation 形状（owner.turn 是对象，不是数字）。 */
+const turnLoc = (turn) => ({ turn, start: 1, end: 2, status: 'completed', steps: [], data: {} })
 const allText = (card) => card.all().map(textOf).join(' | ')
 
 function outline(extra) {
@@ -31,15 +33,20 @@ function outline(extra) {
 	return { cwd: '/x', sessions, branches: [], merges: [], revision: 1, ...((extra && extra.top) || {}) }
 }
 
-console.log('用例 1：ownsLastTurn —— turn 优先，回退 closingSeq')
+console.log('用例 1：ownsLastTurn —— owner.seq 对 closingSeq 优先，TurnLocation 兜底')
 {
 	const entry = { turn: 2, closingSeq: 55 }
-	check(ownsLastTurn(entry, { turn: 2, seq: 999 }) === true, '数字 turn 对上就 true（不看 seq）')
-	check(ownsLastTurn(entry, { turn: 3, seq: 55 }) === false, '数字 turn 对不上就 false（即便 seq 对）')
-	check(ownsLastTurn(entry, { seq: 55 }) === true, '没有数字 turn 时退回 closingSeq')
+	check(ownsLastTurn(entry, { turn: turnLoc(2), seq: 55 }) === true, '真实 TurnLocation + seq 对上就 true')
+	check(ownsLastTurn(entry, { turn: turnLoc(2), seq: 999 }) === true, 'seq 对不上时退回 owner.turn.turn')
+	check(ownsLastTurn(entry, { turn: turnLoc(3), seq: 55 }) === true, 'seq 对上即命中（设计稿按 owner.seq 找轮）')
+	check(ownsLastTurn(entry, { turn: turnLoc(3), seq: 54 }) === false, 'seq 与轮次都对不上 false')
+	check(ownsLastTurn(entry, { seq: 55 }) === true, '没有 turn 对象时用 seq 对 closingSeq')
 	check(ownsLastTurn(entry, { seq: 54 }) === false, 'closingSeq 对不上 false')
-	check(ownsLastTurn({ turn: 2 }, { seq: 55 }) === false, 'entry 没有 closingSeq 时 false')
-	check(ownsLastTurn(null, { turn: 2 }) === false && ownsLastTurn(entry, null) === false, '非对象 false')
+	check(ownsLastTurn(entry, { turn: turnLoc(2) }) === true, '没有 seq 时退回 owner.turn.turn')
+	check(ownsLastTurn(entry, { turn: 2 }) === true, '兼容旧的数字 turn')
+	check(ownsLastTurn({ turn: 2 }, { turn: turnLoc(2) }) === true, 'entry 没有 closingSeq 时退回数字 turn')
+	check(ownsLastTurn({ turn: 2 }, { seq: 55 }) === false, 'entry 没有 closingSeq 且 owner 没有 turn 时 false')
+	check(ownsLastTurn(null, { turn: turnLoc(2) }) === false && ownsLastTurn(entry, null) === false, '非对象 false')
 }
 
 console.log('用例 2：pendingRowsFor 的显示条件')
@@ -47,10 +54,10 @@ console.log('用例 2：pendingRowsFor 的显示条件')
 	const merge = { id: 'm1', target: 'main', branch: 'b1', nodes: [3, 4], text: '注入文本' }
 	const branches = [{ id: 'b1', parent: 'main', cutTurn: 1, question: '追问摘要' }]
 	const base = outline({ top: { branches, merges: [merge] } })
-	const owner = { turn: 1, seq: 10 }
+	const owner = { turn: turnLoc(1), seq: 10 }
 	check(pendingRowsFor(base, 'main', owner).length === 1, '目标会话、空闲、最后一轮已完成、owner 命中 → 显示')
 	check(pendingRowsFor(base, 'other', owner).length === 0, '别的会话不显示')
-	check(pendingRowsFor(base, 'main', { turn: 2 }).length === 0, 'owner 不对不显示')
+	check(pendingRowsFor(base, 'main', { turn: turnLoc(2), seq: 99 }).length === 0, 'owner 不对不显示')
 	check(pendingRowsFor(outline({ main: { running: true }, top: { branches, merges: [merge] } }), 'main', owner).length === 0, '会话在跑不显示')
 	check(pendingRowsFor(outline({ main: { turns: [{ turn: 1, seq: 10, done: false, inherited: false }] }, top: { branches, merges: [merge] } }), 'main', owner).length === 0, '最后一轮没完成不显示')
 	check(pendingRowsFor(outline({ main: { checkout: { status: 'open', cutTurn: 1, question: 'q', nodes: {} } }, top: { branches, merges: [merge] } }), 'main', owner).length === 0, 'checkout 分支上不显示')
@@ -105,7 +112,7 @@ console.log('用例 5：AskTail —— 普通会话显示追问，分支/子代�
 		main: { turns: [{ turn: 1, seq: 10, closingSeq: 10, done: true, inherited: false, prompt: '问' }] },
 	})
 	checkoutStore.publish(normal, '/x')
-	const card = mount(h(AskTail, { sessionId: 'main', api, turn: 1, seq: 10 }))
+	const card = mount(h(AskTail, { sessionId: 'main', api, turn: turnLoc(1), seq: 10 }))
 	check(card.find((el) => el.props['data-dsh-chat-tree-ask'] === '1') !== undefined, '普通会话渲染追问入口')
 	check(allText(card).includes('追问'), '有「追问」按钮')
 	const ask = card.find((el) => el.tag === 'span' && el.props.role === 'button' && textOf(el) === '追问')
@@ -119,7 +126,7 @@ console.log('用例 5：AskTail —— 普通会话显示追问，分支/子代�
 		top: { branches: [{ id: 'co', parent: 'main', cutTurn: 1, question: '追问' }] },
 	})
 	checkoutStore.publish(branch, '/x')
-	const branchCard = mount(h(AskTail, { sessionId: 'co', api, turn: 2, seq: 20 }))
+	const branchCard = mount(h(AskTail, { sessionId: 'co', api, turn: turnLoc(2), seq: 20 }))
 	check(branchCard.find((el) => el.props['data-dsh-chat-tree-ask'] === '1') === undefined, '追问分支上不显示追问入口')
 	branchCard.unmount()
 
@@ -127,14 +134,14 @@ console.log('用例 5：AskTail —— 普通会话显示追问，分支/子代�
 		sessions: [{ id: 'sub', parentId: 'main', origin: 'subagent', delegationDepth: 1, turns: [{ turn: 2, seq: 20, closingSeq: 20, done: true, inherited: false, prompt: '子' }] }],
 	})
 	checkoutStore.publish(sub, '/x')
-	const subCard = mount(h(AskTail, { sessionId: 'sub', api, turn: 2, seq: 20 }))
+	const subCard = mount(h(AskTail, { sessionId: 'sub', api, turn: turnLoc(2), seq: 20 }))
 	check(subCard.find((el) => el.props['data-dsh-chat-tree-ask'] === '1') === undefined, '子代理分叉上不显示追问入口')
 	subCard.unmount()
 
 	// 分支徽标：父会话上同一 (parent, cutTurn) 有一条追问 → 显示「分支 · 状态」，点击跳转
 	checkoutStore.publish(branch, '/x')
 	const opened = []
-	const parentCard = mount(h(AskTail, { sessionId: 'main', api: { checkout: api.checkout, open: (id) => opened.push(id) }, turn: 1, seq: 10 }))
+	const parentCard = mount(h(AskTail, { sessionId: 'main', api: { checkout: api.checkout, open: (id) => opened.push(id) }, turn: turnLoc(1), seq: 10 }))
 	check(allText(parentCard).includes('分支 · '), '父会话这条回答尾部有分支徽标')
 	const badge = parentCard.find((el) => el.props.role === 'button' && textOf(el).startsWith('分支 · '))
 	parentCard.fire(badge, 'onClick', { stopPropagation() {} })
@@ -144,7 +151,7 @@ console.log('用例 5：AskTail —— 普通会话显示追问，分支/子代�
 	// 占位行显示：同一个 main + 一条 pending merge → AskTail 里也有占位行
 	const pendingOutlines = outline({ top: { branches: [{ id: 'b1', parent: 'main', cutTurn: 1, question: '追问' }], merges: [{ id: 'm1', target: 'main', branch: 'b1', nodes: [3], text: '注入文本' }] } })
 	checkoutStore.publish(pendingOutlines, '/x')
-	const pendingCard = mount(h(AskTail, { sessionId: 'main', api, turn: 1, seq: 10 }))
+	const pendingCard = mount(h(AskTail, { sessionId: 'main', api, turn: turnLoc(1), seq: 10 }))
 	check(allText(pendingCard).includes('待注入 · 来自分支「追问」· 1 个节点'), 'AskTail 里渲染待注入占位行')
 	pendingCard.unmount()
 	checkoutStore.reset()

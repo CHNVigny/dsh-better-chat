@@ -11,7 +11,7 @@ import { TAPPABLE } from './pointer.js'
 import { branchesList } from './checkout-store.js'
 import { useCheckout } from './hooks.js'
 import { isSubagentFork } from './fork-kind.js'
-import { PendingRow, pendingRowsFor } from './pending-row.js'
+import { PendingRow, ownerTurnNumber, pendingRowsFor, turnOfOwner } from './pending-row.js'
 
 /**
  * 错误码 → 给用户看的一句话。
@@ -81,8 +81,15 @@ export function AskTail(props) {
 	const isBranch = (session !== undefined && session.checkout !== undefined) || branchList.some((branch) => branch.id === sessionId)
 	const hidden = !outlines || session === undefined || isBranch || isSubagentFork(session)
 	const pending = hidden ? [] : pendingRowsFor(outlines, sessionId, props)
-	const turn = props.turn
-	const related = hidden || typeof turn !== 'number'
+	// 宿主 turnTail 槽位的 owner.seq 是收尾助手消息 seq；真实 owner.turn 是
+	// TurnLocation 对象而不是数字。按设计稿用 owner.seq 找轮次，必要时才读 owner.turn?.turn。
+	const ownerEntry = hidden ? undefined : turnOfOwner(session, props)
+	const turn = ownerEntry !== undefined ? ownerEntry.turn : ownerTurnNumber(props)
+	const knownTurn = hidden || turn === undefined
+		? undefined
+		: (Array.isArray(session.turns) ? session.turns : []).find((entry) => entry !== null && typeof entry === 'object' && entry.turn === turn)
+	const canAsk = knownTurn !== undefined && knownTurn.done === true
+	const related = !canAsk
 		? []
 		: branchList.filter((branch) => branch.parent === sessionId && branch.cutTurn === turn)
 
@@ -93,7 +100,7 @@ export function AskTail(props) {
 		setRequestId(null)
 		setBusy(false)
 		setListOpen(false)
-	}, [props.turn, sessionId])
+	}, [props.seq, sessionId])
 
 	if (hidden && pending.length === 0) return null
 
@@ -131,7 +138,7 @@ export function AskTail(props) {
 		setDraft('')
 	}
 
-	const askPart = hidden || typeof turn !== 'number'
+	const askPart = !canAsk
 		? null
 		: h('div', {
 			key: 'ask',
