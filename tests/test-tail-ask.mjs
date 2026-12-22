@@ -112,6 +112,31 @@ try {
 	await tick(10)
 	check(paneStore.getState().sessionId === 'HALF', `prompt-failed 时该选中已建分支 HALF，实际 ${paneStore.getState().sessionId}`)
 	check(card.find((el) => String(el.textContent || '').includes('分支已建，追问未发出')) !== undefined, 'prompt-failed 该显示原地提示')
+
+	// 6. 已有追问分支还在跑：徽标显示「运行中」，但同一轮仍能再追问一条新分支
+	const runningOutlines = baseOutlines([b1])
+	runningOutlines.sessions[1].running = true
+	runningOutlines.sessions[1].turns = [{ ...turnOf(2), done: false, endSeq: undefined, closingSeq: undefined }]
+	checkoutStore.publish(runningOutlines, '/x')
+	paneStore.reset()
+	const againCalls = []
+	card = mount(h(AskTail, { sessionId: 'P', seq: 15, api: { checkout: async (body) => { againCalls.push(body); return { branch: { id: 'NEW2', questionSent: true } } } } }))
+	await tick(5)
+	check(buttonsWithText(card, '分支 · 运行中')[0] !== undefined, '分支还在跑时徽标该显示「分支 · 运行中」')
+	const again = buttonsWithText(card, '再追问')[0]
+	check(again !== undefined, '已有追问分支时该保留「再追问」入口')
+	card.fire(again, 'onClick', { stopPropagation() {} })
+	await tick(5)
+	const againInput = card.byProp('data-dsh-chat-tree-ask-input', '1')
+	check(againInput !== undefined, '点「再追问」后该出现输入框')
+	card.fire(againInput, 'onChange', { target: { value: '第二条追问' } })
+	await tick(5)
+	card.fire(buttonsWithText(card, '发送追问')[0], 'onClick', { stopPropagation() {} })
+	await tick(10)
+	check(againCalls.length === 1 && againCalls[0].question === '第二条追问', '「再追问」该照常调 api.checkout 建新分支')
+	check(paneStore.getState().sessionId === 'NEW2', `再追问成功后该选中新分支 NEW2，实际 ${paneStore.getState().sessionId}`)
+	card.unmount()
+	card = undefined
 } finally {
 	if (card) card.unmount()
 }

@@ -328,20 +328,11 @@ export function AskTail(props) {
 				style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
 			}, [
 				related.length === 0
-					? (open
-						? null
-						: h('span', {
-							key: 'askbtn',
-							role: 'button',
-							style: Object.assign({
-								flex: '0 0 auto', cursor: 'pointer', fontSize: '11px', lineHeight: '18px',
-								padding: '0 7px', borderRadius: '4px', border: `1px solid ${C.line}`, color: C.muted,
-							}, TAPPABLE),
-							onClick: (event) => { event.stopPropagation(); setOpen(true) },
-						}, '追问'))
+					? null
 					: h('span', {
 						key: 'badges',
 						role: 'button',
+						'data-dsh-chat-tree-ask-badges': '1',
 						style: Object.assign({
 							flex: '0 0 auto', cursor: 'pointer', fontSize: '11px', lineHeight: '18px',
 							padding: '0 7px', borderRadius: '4px', border: `1px solid ${C.line}`, color: C.accent,
@@ -357,6 +348,18 @@ export function AskTail(props) {
 					}, related.length === 1
 						? `分支 · ${branchState(outlines, related[0])}`
 						: `${related.length} 条追问`),
+				open
+					? null
+					: h('span', {
+						key: 'askbtn',
+						role: 'button',
+						'data-dsh-chat-tree-ask-start': '1',
+						style: Object.assign({
+							flex: '0 0 auto', cursor: 'pointer', fontSize: '11px', lineHeight: '18px',
+							padding: '0 7px', borderRadius: '4px', border: `1px solid ${C.line}`, color: C.muted,
+						}, TAPPABLE),
+						onClick: (event) => { event.stopPropagation(); setOpen(true) },
+					}, related.length === 0 ? '追问' : '再追问'),
 				open
 					? h('span', {
 						key: 'cancel',

@@ -331,7 +331,7 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 - **为什么不能只看 `parentSession`**：原生 fork 不写它（见 NATIVE-BASELINE），subagent 也写它，两类会撞；checkout 的权威标记只能是 overlay，`parentSession` / `lineage` 只是兜底。`collect` 每次重算时 `lineage` = `header.parentSession ?? checkout.parentOf(id)`，**没有父就不写**（不再写 `undefined`）。
 - **建子会话时写 `parentSession`**：宿主原生 fork 不写 `parentSession`，但 billion-context 的 DSH 插件要靠 `isSeeded && parentSession` 才认 fork、继承父会话的压缩态（#4215）；缺了它，子会话拿到压缩前的原始前缀，长对话会直接超模型窗口。DSH 0.2.2 自己也把 `parentSession` 当子智能体标记来拼会话列表，所以**不能** fork 后只改内存里的 header —— 会造成磁盘 header 与内存 header 不一致，`/api/session/list` 直接报错。现在 `checkout-routes.js` 的 `forkChild` 按宿主原生 fork 的步骤自己建子会话（`sessionQuery.observeSession` 取前缀 → 拼 `session/end-seed` → `agents.create`，`meta` 里直接写 `parentSession` + `isSeeded`），`parentSession` 随 header 落盘，两边一致；拿不到宿主内部服务时回退原生 `sessionController.fork`。账本的权威标记不变，`parentSession` 只是让宿主/插件侧辨认更顺。
 - **分支局部节点**：`foldOutline` 折出 `inherited`（继承段）、`rewound`（被 replace 的提问行）、`forkTurn = effectiveForkTurn`。并回面板只列 `!inherited && !rewound` 的轮次；已并回的不可再选，已丢弃的灰显、重新打开后可再选。
-- **嵌套追问**：追问分支里自己的轮次可以继续开追问，新分支的 `parent` 就是这条分支（账本形成分支树，`related` 按 `parent + cutTurn` 归组）。继承来的轮次（`entry.inherited === true`）不能当切点（`checkout/parent-is-branch`，文案提示去原对话里问）；客户端追问入口/引用追问按钮对 `inherited` 轮次隐藏，对分支自有轮次照常显示。门禁不再按「父是 checkout 分支」整条拦，只按切点是否属于该会话自己。
+- **嵌套追问**：追问分支里自己的轮次可以继续开追问，新分支的 `parent` 就是这条分支（账本形成分支树，`related` 按 `parent + cutTurn` 归组）。继承来的轮次（`entry.inherited === true`）不能当切点（`checkout/parent-is-branch`，文案提示去原对话里问）；客户端追问入口/引用追问按钮对 `inherited` 轮次隐藏，对分支自有轮次照常显示；同一条回答已有追问分支时，徽标旁仍保留「再追问」入口，可再开一条（`/checkout` 不限制同轮多分支）。门禁不再按「父是 checkout 分支」整条拦，只按切点是否属于该会话自己。
 
 ### 存储：`branches.json`
 
