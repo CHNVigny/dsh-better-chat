@@ -143,6 +143,20 @@ export function foldConversation(events) {
  * @returns 被遮掉的 seq 集合
  */
 export function shadowedSeqs(events) {
+	return foldSurface(events).shadowed
+}
+
+/**
+ * 当前 surface 上还活着的节点 seq（按顺序）。
+ * 删除一轮时要知道提问行后面紧跟着哪些节点，好一次 replace 掉整轮。
+ * @param events - 该会话的全部事件
+ * @returns 当前 surface 的节点 seq 列表
+ */
+export function surfaceNodeSeqs(events) {
+	return foldSurface(events).nodes
+}
+
+function foldSurface(events) {
 	const nodes = []
 	const shadowed = new Set()
 	for (const event of events) {
@@ -159,7 +173,7 @@ export function shadowedSeqs(events) {
 		for (const seq of nodes.slice(startIdx, endIdx + 1)) shadowed.add(seq)
 		nodes.splice(startIdx, endIdx - startIdx + 1, event.seq)
 	}
-	return shadowed
+	return { nodes, shadowed }
 }
 
 /**
@@ -296,6 +310,15 @@ export function foldOutline(events) {
 	const shadowed = shadowedSeqs(events)
 	if (shadowed.size > 0) {
 		for (const entry of turns) if (entry.promptSeq !== undefined && shadowed.has(entry.promptSeq)) entry.rewound = true
+	}
+	// 聊天树自己打的「删除这一轮」标记（空的 system/message carrier，不进模型上下文）。
+	// 删除同时会遮掉提问行，所以上面已经标了 rewound；这里再标 deleted，供树隐藏节点、界面显示删除态。
+	for (const event of events) {
+		if (event.type !== 'system/message') continue
+		const data = event.data || {}
+		if (data.deletedBy !== 'dsh-chat-tree' || !Number.isSafeInteger(data.deletedTurn) || !Number.isSafeInteger(data.deletedPromptSeq)) continue
+		const entry = turns.find((item) => item.turn === data.deletedTurn)
+		if (entry !== undefined && entry.promptSeq === data.deletedPromptSeq) entry.deleted = true
 	}
 
 	// `seeded`：日志里有没有 fork 留下的 end-seed。有它却没有 forkTurn 不是半成品 ——

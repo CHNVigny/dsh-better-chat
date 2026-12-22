@@ -195,13 +195,14 @@ console.log('用例 1：装上之后该有的都在')
 		'/plugins/dsh-chat-tree/outlines',
 		'/plugins/dsh-chat-tree/quote-ask',
 		'/plugins/dsh-chat-tree/shape',
+		'/plugins/dsh-chat-tree/turn/delete',
 	].join(' ')
-	check(paths.length === 11, `注册了 ${paths.length} 个路由，应该是 11 个：${paths.join(' ')}`)
+	check(paths.length === 12, `注册了 ${paths.length} 个路由，应该是 12 个：${paths.join(' ')}`)
 	check(paths.join(' ') === expected, `路由不对：${paths.join(' ')}`)
 	const listenerEvents = host.state.listeners.map((one) => one.event).sort().join(' ')
 	check(listenerEvents === 'agent/created agent/pre-step', `监听不对：${listenerEvents}`)
 	check(world.namespaces.has('dsh-chat-tree'), '设置 namespace 没注册上')
-	console.log(`  11 个路由 + agent/created + agent/pre-step 监听 + 设置 namespace`)
+	console.log(`  12 个路由 + agent/created + agent/pre-step 监听 + 设置 namespace`)
 	host.dispose()
 	check(host.state.routes.size === 0, `停用后还剩 ${host.state.routes.size} 个路由 —— 界面没了但接口还在答`)
 	check(host.state.listeners.length === 0, '停用后还在监听 —— 会继续接管别人的分支或注入并回内容')
@@ -226,9 +227,9 @@ console.log('用例 2：停用 → 再启用（市场里点两下就会走这条
 		failure = error
 	}
 	check(failure === undefined, `再启用抛了：${failure && failure.message}`)
-	check(second.state.routes.size === 11, `再启用后只剩 ${second.state.routes.size} 个路由`)
+	check(second.state.routes.size === 12, `再启用后只剩 ${second.state.routes.size} 个路由`)
 	check(world.namespaces.has('dsh-chat-tree'), '再启用后设置 namespace 没回来')
-	console.log('  第二次装上照样是 11 个路由 + namespace')
+	console.log('  第二次装上照样是 12 个路由 + namespace')
 	second.dispose()
 }
 
@@ -320,7 +321,7 @@ console.log('用例 5b：装上 / 停用都不写 branches.json；停用后再�
 			failure = error
 		}
 		check(failure === undefined, `停用后重启抛了：${failure && failure.message}`)
-		check(again.state.routes.size === 11, `停用后再启用只挂了 ${again.state.routes.size} 个路由`)
+		check(again.state.routes.size === 12, `停用后再启用只挂了 ${again.state.routes.size} 个路由`)
 		again.dispose()
 		world.namespaces.clear()
 		console.log('  空装载不落盘；停用后无残留；再启用 11 条路由全回来')
@@ -344,7 +345,7 @@ console.log('用例 6：0.2 的宿主没有 settings.register —— 两半都�
 		failure = error
 	}
 	check(failure === undefined, `0.2 宿主上 apply 抛了：${failure && failure.message}`)
-	check(host.state.routes.size === 11, `0.2 宿主上只注册了 ${host.state.routes.size} 个路由`)
+	check(host.state.routes.size === 12, `0.2 宿主上只注册了 ${host.state.routes.size} 个路由`)
 	check(world.namespaces.size === 0, '0.2 宿主上不该再登记 namespace（它没有这个概念）')
 	check(host.state.logs.some((line) => /Config/.test(line)), '0.2 宿主上该有一行日志说明设置改走 Config')
 	host.dispose()

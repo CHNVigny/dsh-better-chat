@@ -43,6 +43,8 @@ import {
 	workspaceOf,
 	ROOT_KEY,
 	rootKeyOf,
+	deleteTurnPlan,
+	deleteTurnAsk,
 } from './tree.js'
 import { buildGraph } from './graph.js'
 import { branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked } from './fork-kind.js'
@@ -134,7 +136,7 @@ export const __pure = {
 	currentOf, withStatus,
 	cutPointOf, cutSet, branchAction, forkBlockedWhy, forkCutSeq, isBranchHead, mergeTargets, blockedWhy, jumpTarget, isFocusedNode, workspaceOf,
 	// 删除 = 归档整条支线：删哪些、为什么删不了、删之前先切到哪
-	deletePlan, deleteBlockedWhy, escapeFrom,
+	deletePlan, deleteBlockedWhy, deleteTurnPlan, deleteTurnAsk, escapeFrom,
 	// 图
 	buildGraph, elide, fisheye, FADE, anchorNode,
 	// 追问分支：分叉种类、共享刷新 store、占位行 / 尾部入口

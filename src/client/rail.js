@@ -920,6 +920,21 @@ export function Rail(props) {
 				},
 				// 删除 = 归档整条支线（tree.js 的 deletePlan）。宿主没有归档服务就不给按钮。
 				canDelete: api.canArchive === true,
+				// 删除一轮：不是归档整条分支，而是把这一轮从模型可见历史里遮掉。
+				// 分支里最后一轮删完时服务端会顺手归档这条分支；当前正看着它的话先切走。
+				canDeleteTurn: typeof api.deleteTurn === 'function',
+				onDeleteTurn: async (node, plan) => {
+					if (!plan || plan.blocked !== undefined) return undefined
+					if (plan.willArchive === true && node.session.id === current) {
+						const to = escapeFrom(node, { sessions: [node.session.id] }, (listState.ids || []).filter((id) => !archived.has(id)))
+						if (to !== undefined) await api.open(to)
+					}
+					await api.deleteTurn({ id: node.session.id, turn: plan.turn })
+					clearTimeout(closeTimer.current)
+					setHover(null)
+					checkoutStore.bump()
+					return undefined
+				},
 				// 名单里有正在看的这条时**先切走**：宿主的当前会话一归档主视图就空了（escapeFrom 挑去处）。
 				// 然后一条条归档（失败只告警），最后清掉悬停、催一次重拉。树上消失靠的是归档集
 				// （archivedSessionIds）跟着宿主变，不用自己回显。

@@ -192,6 +192,13 @@ export function apply(ctx) {
 		},
 
 		/**
+		 * 删除某一轮对话。宿主会在 surface 里遮掉这一轮，并返回是否顺手归档了空分支。
+		 * @param payload - `{id, turn}`
+		 * @returns `{id, turn, deleted, archived, remaining}`
+		 */
+		deleteTurn: (payload) => postJson('/turn/delete', payload),
+
+		/**
 		 * 改树形关系。补丁一律由 `shapeOps` 造（见 tree.js），别自己拼字段。
 		 * @param patch - `shapeOps.*` 的产物
 		 * @returns 打完补丁的完整形状；失败是 undefined（调用方据此决定要不要回显）

@@ -562,6 +562,46 @@ export function deletePlan(node) {
 }
 
 /**
+ * 「删除这一轮」的计划：删掉某一轮对话（不是归档整条支线）。
+ *
+ * 宿主那边是往 surface 里追加一条 replace 标记，把这一轮的提问和回答一起遮掉，
+ * 模型下一轮起不再看到它；树图里这一轮直接消失。分支里自己的轮次全删完时，
+ * 宿主会把这条分支会话也归档（`willArchive` 用来提前告诉用户）。
+ * @param node - 被点的节点
+ * @returns `{turn, prompt, willArchive}`；不能删是 `{blocked: 原因}`
+ */
+export function deleteTurnPlan(node) {
+	if (!node || node.entry === undefined) return { blocked: '树根空节点不是哪一轮，删不了' }
+	if (node.branchKind === 'subagent') return { blocked: '多智能体分叉是只读的，删不了' }
+	if (node.session?.running === true) return { blocked: '这条会话正在运行，等它停下来再删' }
+	const entry = node.entry
+	if (entry.inherited === true) return { blocked: '这一轮是从父分支继承来的，只能去父分支里删' }
+	if (entry.deleted === true) return { blocked: '这一轮已经删过了' }
+	if (entry.rewound === true) return { blocked: '这一轮已经撤回了' }
+	if (entry.compact === true) return { blocked: '压缩轮删不了；要清掉压缩前的对话，请删具体的轮次' }
+	if (entry.promptSeq === undefined) return { blocked: '这一轮没有可删除的提问行' }
+	const turns = Array.isArray(node.session?.turns) ? node.session.turns : []
+	const ownAlive = turns.filter((item) => item.inherited !== true && item.rewound !== true && item.deleted !== true)
+	const isBranch = node.session?.isSeeded === true || (node.branchKind !== undefined && node.branchKind !== 'main')
+	const willArchive = isBranch && ownAlive.length === 1 && ownAlive[0].promptSeq === entry.promptSeq
+	return {
+		turn: entry.turn,
+		prompt: typeof entry.prompt === 'string' && entry.prompt !== '' ? entry.prompt : '',
+		willArchive,
+	}
+}
+
+/**
+ * 删除一轮的确认文案。
+ * @param plan - `deleteTurnPlan` 的结果
+ * @returns 给用户看的一句话
+ */
+export function deleteTurnAsk(plan) {
+	const what = plan.prompt === '' ? `第 ${plan.turn} 轮` : `「${plan.prompt}」`
+	return `删掉这一轮${what}？它会从这条会话的模型上下文里移除，之后模型不再记得它。${plan.willArchive === true ? '删完这条分支没有自己的轮次了，分支会一起归档。' : ''}`
+}
+
+/**
  * 这个「删除」现在为什么按不了。和 `forkBlockedWhy` 同一套："按不了就说清楚"。
  * @param node - 被点的节点
  * @returns 原因；能删就是空串

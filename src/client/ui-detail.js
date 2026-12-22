@@ -15,7 +15,7 @@
  */
 import { h, react } from './runtime.js'
 import { C, Z } from './const.js'
-import { branchAction, deleteBlockedWhy, deletePlan, forkBlockedWhy, isBranchHead } from './tree.js'
+import { branchAction, deleteBlockedWhy, deletePlan, deleteTurnAsk, deleteTurnPlan, forkBlockedWhy, isBranchHead } from './tree.js'
 import { isTreeActionBlocked } from './fork-kind.js'
 import { NO_ZOOM, TAPPABLE, useHover } from './pointer.js'
 import { CUSTOM, GLYPH_STORE_MAX, PICTURE, RARE_SHAPES, SHAPES, favShape, preview } from './shapes.js'
@@ -701,6 +701,8 @@ export function Detail(props) {
 	const [mergingBranch, setMergingBranch] = react.useState(false)
 	// 删除按了第一下、正在等第二下。是"对**这个**节点"的第一下：换节点、收起卡片都要清。
 	const [confirming, setConfirming] = react.useState(false)
+	// 删除某一轮按了第一下，等第二下
+	const [confirmingTurn, setConfirmingTurn] = react.useState(false)
 	// 名字框里有没有光标。和 `dirty` 一起决定"这张卡现在不许关、也不许换点"。
 	const [typing, setTyping] = react.useState(false)
 	// 灰掉的按钮、小牌子上那些理由全写在 `title` 里，而 **title 在触摸设备上
@@ -713,6 +715,7 @@ export function Detail(props) {
 		setMerging(false)
 		setMergingBranch(false)
 		setConfirming(false)
+		setConfirmingTurn(false)
 		setDraft(null)
 		setNote(null)
 		setTyping(false)
@@ -720,6 +723,7 @@ export function Detail(props) {
 	// 卡片一收起（双击、点外面、保存），还没按第二下的删除就作废
 	react.useEffect(() => {
 		if (!expanded) setConfirming(false)
+		if (!expanded) setConfirmingTurn(false)
 		if (!expanded) setMergingBranch(false)
 	}, [expanded])
 
@@ -919,7 +923,7 @@ export function Detail(props) {
 				? blocked('✕', '先保存或放弃这次改名')
 				: deleteBlockedWhy(node) !== ''
 					? blocked('✕', deleteBlockedWhy(node))
-					: button('✕', DELETE_TITLE, () => setConfirming(!confirming), DANGER),
+					: button('✕', DELETE_TITLE, () => { setConfirmingTurn(false); setConfirming(!confirming) }, DANGER),
 	])
 
 	// 收藏图标那一排。**只在收藏过的点上露面** —— 没收藏的话它改的是个看不见的东西。
@@ -991,6 +995,22 @@ export function Detail(props) {
 				mainBusy: props.mainBusy === true,
 				onMerge: (turns) => props.onMergeBranch(node, turns),
 			}),
+		!expanded || dirty || readonly || props.canDeleteTurn !== true
+			? null
+			: h('div', {
+				key: 'turn-del',
+				style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', gap: `${ROOM}px`, width: '100%', marginTop: `${ROOM}px` },
+			}, [
+				word('删除这一轮', '删掉这一轮：从会话的模型上下文里移除，之后模型不再记得它', () => {
+					const plan = deleteTurnPlan(node)
+					if (plan.blocked !== undefined) {
+						setNote(plan.blocked)
+						return
+					}
+					setConfirming(false)
+					setConfirmingTurn(!confirmingTurn)
+				}, DANGER),
+			]),
 	]
 
 	// ===== 删除的确认行 =====
@@ -1009,6 +1029,32 @@ export function Detail(props) {
 			if (typeof props.onDelete === 'function') props.onDelete(node, plan)
 		}, DANGER),
 	])
+
+	// ===== 删除一轮的确认行 =====
+	const turnPlan = shown && expanded && confirmingTurn && !dirty && props.canDeleteTurn === true ? deleteTurnPlan(node) : undefined
+	const turnConfirmLine = turnPlan === undefined ? null : h('div', {
+		key: 'confirm-turn',
+		style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', gap: `${ROOM}px`, width: '100%', marginTop: `${ROOM}px` },
+	}, turnPlan.blocked !== undefined
+		? [
+			h('span', { key: 'ask', style: { flex: '1 1 100%', fontSize: '11.5px', lineHeight: 1.5, color: C.text } }, `这一轮现在删不了：${turnPlan.blocked}`),
+			word('知道了', '收起', () => setConfirmingTurn(false)),
+		]
+		: [
+			h('span', { key: 'ask', style: { flex: '1 1 100%', fontSize: '11.5px', lineHeight: 1.5, color: C.text } }, deleteTurnAsk(turnPlan)),
+			word('取消', '不删了', () => setConfirmingTurn(false)),
+			word('删除', '确认删除这一轮', async () => {
+				if (typeof props.onDeleteTurn !== 'function') return
+				try {
+					await props.onDeleteTurn(node, turnPlan)
+					setConfirmingTurn(false)
+					setExpanded(false)
+				} catch (error) {
+					setConfirmingTurn(false)
+					setNote(`删除失败：${error?.message || error}`)
+				}
+			}, DANGER),
+		])
 
 	return h(
 		'div',
@@ -1051,6 +1097,7 @@ export function Detail(props) {
 		noteLine,
 		body,
 		confirmLine,
+		turnConfirmLine,
 		!shown || !expanded || !merging || dirty ? null : h(MergeList, {
 			key: 'merge',
 			targets: props.targets || [],

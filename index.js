@@ -24,7 +24,7 @@ import { createCheckout } from './src/host/checkout.js'
 import { REQUEST_ID_MAX_CHARS, QUESTION_MAX_CHARS, createCheckoutRoutes, outlinesMeta } from './src/host/checkout-routes.js'
 import { MERGE_MAX_NODES, reconcileOutlines, registerMergeInject } from './src/host/merge-inject.js'
 import { collect } from './src/host/collect.js'
-import { CONVERSATION_MAX_CHARS, allText, cacheKeyOf, effectiveForkTurn, foldConversation, readSessionEvents, shadowedSeqs } from './src/host/outline.js'
+import { CONVERSATION_MAX_CHARS, allText, cacheKeyOf, effectiveForkTurn, foldConversation, readSessionEvents, shadowedSeqs, surfaceNodeSeqs } from './src/host/outline.js'
 import { patchLabels, readLabels } from './src/host/labels.js'
 import { graft } from './src/host/graft.js'
 import { HttpError, raw, route } from './src/host/http.js'
@@ -34,6 +34,7 @@ import { iconDir } from './src/host/paths.js'
 import { SIDECAR_QUIET_MS, markRewound, rewindStateOf, statusProbe, turnHidden } from './src/host/rewind.js'
 import { readShape, reshape } from './src/host/shape.js'
 import { SETTINGS_NS, SETTINGS_SCHEMA } from './src/host/settings.js'
+import { deleteTurnOf, turnDeletePayloadOf, turnDeletePlanOf, turnDeleteRangeOf, DELETE_MARK } from './src/host/turn-delete.js'
 
 /** cordis 插件名。 */
 export const name = 'tree'
@@ -67,9 +68,10 @@ export const __test = {
 	adoptBranch, forkTurnOf, inheritedPendingIds, lineage, scheduleGraftRetry, cancelPendingGrafts,
 	putIcon, readIcon, isIconId, iconDir, ICON_KEEP, ICON_MAX,
 	statusProbe, rewindStateOf, markRewound, turnHidden, SIDECAR_QUIET_MS,
-	collect, shadowedSeqs, effectiveForkTurn, cacheKeyOf, readLabels, patchLabels,
+	collect, shadowedSeqs, surfaceNodeSeqs, effectiveForkTurn, cacheKeyOf, readLabels, patchLabels,
 	createCheckout, createCheckoutRoutes, outlinesMeta, MERGE_MAX_NODES, reconcileOutlines, registerMergeInject,
 	foldConversation, allText, readSessionEvents, CONVERSATION_MAX_CHARS, conversationOf,
+	deleteTurnOf, turnDeletePayloadOf, turnDeletePlanOf, turnDeleteRangeOf, DELETE_MARK,
 }
 
 /**
@@ -190,6 +192,7 @@ export function apply(ctx) {
 	route(ctx, '/branch/merge', { POST: ({ body }) => routes.mergeBranch(body) })
 	route(ctx, '/branch/discard', { POST: ({ body }) => routes.discardBranch(body) })
 	route(ctx, '/branch/reopen', { POST: ({ body }) => routes.reopenBranch(body) })
+	route(ctx, '/turn/delete', { POST: ({ body }) => deleteTurnOf(ctx, body) })
 
 	route(ctx, '/shape', {
 		GET: () => readShape(),

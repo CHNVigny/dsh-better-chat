@@ -1354,6 +1354,46 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
+		 * 「删除这一轮」的计划：删掉某一轮对话（不是归档整条支线）。
+		 *
+		 * 宿主那边是往 surface 里追加一条 replace 标记，把这一轮的提问和回答一起遮掉，
+		 * 模型下一轮起不再看到它；树图里这一轮直接消失。分支里自己的轮次全删完时，
+		 * 宿主会把这条分支会话也归档（`willArchive` 用来提前告诉用户）。
+		 * @param node - 被点的节点
+		 * @returns `{turn, prompt, willArchive}`；不能删是 `{blocked: 原因}`
+		 */
+		function deleteTurnPlan(node) {
+			if (!node || node.entry === undefined) return { blocked: '树根空节点不是哪一轮，删不了' }
+			if (node.branchKind === 'subagent') return { blocked: '多智能体分叉是只读的，删不了' }
+			if (node.session?.running === true) return { blocked: '这条会话正在运行，等它停下来再删' }
+			const entry = node.entry
+			if (entry.inherited === true) return { blocked: '这一轮是从父分支继承来的，只能去父分支里删' }
+			if (entry.deleted === true) return { blocked: '这一轮已经删过了' }
+			if (entry.rewound === true) return { blocked: '这一轮已经撤回了' }
+			if (entry.compact === true) return { blocked: '压缩轮删不了；要清掉压缩前的对话，请删具体的轮次' }
+			if (entry.promptSeq === undefined) return { blocked: '这一轮没有可删除的提问行' }
+			const turns = Array.isArray(node.session?.turns) ? node.session.turns : []
+			const ownAlive = turns.filter((item) => item.inherited !== true && item.rewound !== true && item.deleted !== true)
+			const isBranch = node.session?.isSeeded === true || (node.branchKind !== undefined && node.branchKind !== 'main')
+			const willArchive = isBranch && ownAlive.length === 1 && ownAlive[0].promptSeq === entry.promptSeq
+			return {
+				turn: entry.turn,
+				prompt: typeof entry.prompt === 'string' && entry.prompt !== '' ? entry.prompt : '',
+				willArchive,
+			}
+		}
+
+		/**
+		 * 删除一轮的确认文案。
+		 * @param plan - `deleteTurnPlan` 的结果
+		 * @returns 给用户看的一句话
+		 */
+		function deleteTurnAsk(plan) {
+			const what = plan.prompt === '' ? `第 ${plan.turn} 轮` : `「${plan.prompt}」`
+			return `删掉这一轮${what}？它会从这条会话的模型上下文里移除，之后模型不再记得它。${plan.willArchive === true ? '删完这条分支没有自己的轮次了，分支会一起归档。' : ''}`
+		}
+
+		/**
 		 * 这个「删除」现在为什么按不了。和 `forkBlockedWhy` 同一套："按不了就说清楚"。
 		 * @param node - 被点的节点
 		 * @returns 原因；能删就是空串
@@ -1553,6 +1593,11 @@ window.__ModuleLoader__.load({
 				let live = anchor
 				for (const entry of ownTurns(session)) {
 					const rewound = entry.rewound === true
+					// 被「删除这一轮」删掉的：已经从模型可见对话里移除，图上也不画。
+					if (entry.deleted === true) {
+						nodeOf.set(keyOf(session.id, entry.turn), live)
+						continue
+					}
 					// 答到一半被中止、然后撤回 —— 这一轮什么都没留下，节点直接不画。
 					// key 仍指到最近还活着的祖先，免得有分支正好从这一轮岔出去、找不到挂载点。
 					if (rewound && entry.done !== true) {
@@ -6805,6 +6850,8 @@ window.__ModuleLoader__.load({
 			const [mergingBranch, setMergingBranch] = react.useState(false)
 			// 删除按了第一下、正在等第二下。是"对**这个**节点"的第一下：换节点、收起卡片都要清。
 			const [confirming, setConfirming] = react.useState(false)
+			// 删除某一轮按了第一下，等第二下
+			const [confirmingTurn, setConfirmingTurn] = react.useState(false)
 			// 名字框里有没有光标。和 `dirty` 一起决定"这张卡现在不许关、也不许换点"。
 			const [typing, setTyping] = react.useState(false)
 			// 灰掉的按钮、小牌子上那些理由全写在 `title` 里，而 **title 在触摸设备上
@@ -6817,6 +6864,7 @@ window.__ModuleLoader__.load({
 				setMerging(false)
 				setMergingBranch(false)
 				setConfirming(false)
+				setConfirmingTurn(false)
 				setDraft(null)
 				setNote(null)
 				setTyping(false)
@@ -6824,6 +6872,7 @@ window.__ModuleLoader__.load({
 			// 卡片一收起（双击、点外面、保存），还没按第二下的删除就作废
 			react.useEffect(() => {
 				if (!expanded) setConfirming(false)
+				if (!expanded) setConfirmingTurn(false)
 				if (!expanded) setMergingBranch(false)
 			}, [expanded])
 
@@ -7023,7 +7072,7 @@ window.__ModuleLoader__.load({
 						? blocked('✕', '先保存或放弃这次改名')
 						: deleteBlockedWhy(node) !== ''
 							? blocked('✕', deleteBlockedWhy(node))
-							: button('✕', DELETE_TITLE, () => setConfirming(!confirming), DANGER),
+							: button('✕', DELETE_TITLE, () => { setConfirmingTurn(false); setConfirming(!confirming) }, DANGER),
 			])
 
 			// 收藏图标那一排。**只在收藏过的点上露面** —— 没收藏的话它改的是个看不见的东西。
@@ -7095,6 +7144,22 @@ window.__ModuleLoader__.load({
 						mainBusy: props.mainBusy === true,
 						onMerge: (turns) => props.onMergeBranch(node, turns),
 					}),
+				!expanded || dirty || readonly || props.canDeleteTurn !== true
+					? null
+					: h('div', {
+						key: 'turn-del',
+						style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', gap: `${ROOM}px`, width: '100%', marginTop: `${ROOM}px` },
+					}, [
+						word('删除这一轮', '删掉这一轮：从会话的模型上下文里移除，之后模型不再记得它', () => {
+							const plan = deleteTurnPlan(node)
+							if (plan.blocked !== undefined) {
+								setNote(plan.blocked)
+								return
+							}
+							setConfirming(false)
+							setConfirmingTurn(!confirmingTurn)
+						}, DANGER),
+					]),
 			]
 
 			// ===== 删除的确认行 =====
@@ -7113,6 +7178,32 @@ window.__ModuleLoader__.load({
 					if (typeof props.onDelete === 'function') props.onDelete(node, plan)
 				}, DANGER),
 			])
+
+			// ===== 删除一轮的确认行 =====
+			const turnPlan = shown && expanded && confirmingTurn && !dirty && props.canDeleteTurn === true ? deleteTurnPlan(node) : undefined
+			const turnConfirmLine = turnPlan === undefined ? null : h('div', {
+				key: 'confirm-turn',
+				style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', gap: `${ROOM}px`, width: '100%', marginTop: `${ROOM}px` },
+			}, turnPlan.blocked !== undefined
+				? [
+					h('span', { key: 'ask', style: { flex: '1 1 100%', fontSize: '11.5px', lineHeight: 1.5, color: C.text } }, `这一轮现在删不了：${turnPlan.blocked}`),
+					word('知道了', '收起', () => setConfirmingTurn(false)),
+				]
+				: [
+					h('span', { key: 'ask', style: { flex: '1 1 100%', fontSize: '11.5px', lineHeight: 1.5, color: C.text } }, deleteTurnAsk(turnPlan)),
+					word('取消', '不删了', () => setConfirmingTurn(false)),
+					word('删除', '确认删除这一轮', async () => {
+						if (typeof props.onDeleteTurn !== 'function') return
+						try {
+							await props.onDeleteTurn(node, turnPlan)
+							setConfirmingTurn(false)
+							setExpanded(false)
+						} catch (error) {
+							setConfirmingTurn(false)
+							setNote(`删除失败：${error?.message || error}`)
+						}
+					}, DANGER),
+				])
 
 			return h(
 				'div',
@@ -7155,6 +7246,7 @@ window.__ModuleLoader__.load({
 				noteLine,
 				body,
 				confirmLine,
+				turnConfirmLine,
 				!shown || !expanded || !merging || dirty ? null : h(MergeList, {
 					key: 'merge',
 					targets: props.targets || [],
@@ -9568,6 +9660,21 @@ window.__ModuleLoader__.load({
 						},
 						// 删除 = 归档整条支线（tree.js 的 deletePlan）。宿主没有归档服务就不给按钮。
 						canDelete: api.canArchive === true,
+						// 删除一轮：不是归档整条分支，而是把这一轮从模型可见历史里遮掉。
+						// 分支里最后一轮删完时服务端会顺手归档这条分支；当前正看着它的话先切走。
+						canDeleteTurn: typeof api.deleteTurn === 'function',
+						onDeleteTurn: async (node, plan) => {
+							if (!plan || plan.blocked !== undefined) return undefined
+							if (plan.willArchive === true && node.session.id === current) {
+								const to = escapeFrom(node, { sessions: [node.session.id] }, (listState.ids || []).filter((id) => !archived.has(id)))
+								if (to !== undefined) await api.open(to)
+							}
+							await api.deleteTurn({ id: node.session.id, turn: plan.turn })
+							clearTimeout(closeTimer.current)
+							setHover(null)
+							checkoutStore.bump()
+							return undefined
+						},
 						// 名单里有正在看的这条时**先切走**：宿主的当前会话一归档主视图就空了（escapeFrom 挑去处）。
 						// 然后一条条归档（失败只告警），最后清掉悬停、催一次重拉。树上消失靠的是归档集
 						// （archivedSessionIds）跟着宿主变，不用自己回显。
@@ -9711,7 +9818,7 @@ window.__ModuleLoader__.load({
 			currentOf, withStatus,
 			cutPointOf, cutSet, branchAction, forkBlockedWhy, forkCutSeq, isBranchHead, mergeTargets, blockedWhy, jumpTarget, isFocusedNode, workspaceOf,
 			// 删除 = 归档整条支线：删哪些、为什么删不了、删之前先切到哪
-			deletePlan, deleteBlockedWhy, escapeFrom,
+			deletePlan, deleteBlockedWhy, deleteTurnPlan, deleteTurnAsk, escapeFrom,
 			// 图
 			buildGraph, elide, fisheye, FADE, anchorNode,
 			// 追问分支：分叉种类、共享刷新 store、占位行 / 尾部入口
@@ -9952,6 +10059,13 @@ window.__ModuleLoader__.load({
 					}
 					return done
 				},
+
+				/**
+				 * 删除某一轮对话。宿主会在 surface 里遮掉这一轮，并返回是否顺手归档了空分支。
+				 * @param payload - `{id, turn}`
+				 * @returns `{id, turn, deleted, archived, remaining}`
+				 */
+				deleteTurn: (payload) => postJson('/turn/delete', payload),
 
 				/**
 				 * 改树形关系。补丁一律由 `shapeOps` 造（见 tree.js），别自己拼字段。

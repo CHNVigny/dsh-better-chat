@@ -73,6 +73,11 @@ export function buildGraph(sessions, currentId, cuts, adopted, tree) {
 		let live = anchor
 		for (const entry of ownTurns(session)) {
 			const rewound = entry.rewound === true
+			// 被「删除这一轮」删掉的：已经从模型可见对话里移除，图上也不画。
+			if (entry.deleted === true) {
+				nodeOf.set(keyOf(session.id, entry.turn), live)
+				continue
+			}
 			// 答到一半被中止、然后撤回 —— 这一轮什么都没留下，节点直接不画。
 			// key 仍指到最近还活着的祖先，免得有分支正好从这一轮岔出去、找不到挂载点。
 			if (rewound && entry.done !== true) {

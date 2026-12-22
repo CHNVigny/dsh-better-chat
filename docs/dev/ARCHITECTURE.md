@@ -53,6 +53,7 @@ npm test          # 先构建再跑全部测试脚本
 | `checkout.js` | 追问分支 / 并回的账本 `branches.json`（原子写、串行、revision CAS、GC） | `shape.json` 一字不动；写操作一律走它的 promise 链 |
 | `fork-kind.js` | 分叉种类：唯一一处认子代理 fork 的判据（`origin === 'subagent'` / `delegationDepth > 0`） | 别在别处再写一份判据 |
 | `merge-inject.js` | 并回内容注入（`agent/pre-step`，一次性消费）、文本组装/限额/提取、日志对账 | 只用延迟注入；`dsh-llm` 懒加载 + 缓存；不自行降级成普通用户消息 |
+| `turn-delete.js` | 「删除这一轮」：用空 `system/message` + surface replace 把一轮从模型可见历史里遮掉，分支自有轮次删空时归档分支 | carrier 必须是空 system 节点（不能是 developer/user），surface 区间只到这一轮 turn/end 之前；不会清长期记忆、不改已 fork 的子分支 |
 | `checkout-routes.js` | 追问分支五条路由（`/checkout`、`/checkout/resend`、`/branch/{merge,discard,reopen}`）与 `/outlines` 的分支/并回增量字段（`branches` 限本 cwd、`branchIds` 为全账本分支 id） | 业务在这里，鉴权与 body 上限在 `http.js`；不动 `shape.json`；自建 fork 子会话（`forkChild`）在 `meta` 里写 `parentSession`（bili 继承压缩态 + 与宿主会话列表的 header 一致），失败回退原生 fork |
 | `http.js` | 路由外壳 + 信任围栏 | 加路由走 `route()`，别自己 `webServer.register`（那样就绕过了鉴权）|
 

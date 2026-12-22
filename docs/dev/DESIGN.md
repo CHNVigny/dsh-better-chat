@@ -1553,8 +1553,8 @@ John 要的是"删除节点"（卡片展开后才露面、要确认）。先定�
 | 点的是 | 能不能删 | 删什么 |
 |---|---|---|
 | 一条支线在图上的**头一个节点**（父亲是树根空节点，或属于别的会话） | 能 | 这条会话 + 图上挂在它底下的子孙会话，全部归档 |
-| 会话**中间**的一轮（父亲是同一条会话） | **不能** —— 日志删不了半截 | 按钮灰掉，title：只能删整条支线；要撤掉这几轮用消息行上的撤回 |
-| 会话的**最后一轮**但不是支线头 | 不能（同上） | 同上 |
+| 会话**中间**的一轮（父亲是同一条会话） | 整条支线删除：不能 | 另有「删除这一轮」按钮（见下），只遮这一轮 |
+| 会话的**最后一轮**但不是支线头 | 整条支线删除：不能（同上） | 同上；删完分支自有轮次为空时会归档分支 |
 | 树根空节点 | 不能 | 它不是哪一轮；要清掉整棵树就逐条删它底下的分支 |
 | 名单里有**正在看**的那条 | 能，但先切走 | 归档前 `escapeFrom` 挑去处：父亲那一轮所在的会话 → 可见列表里第一个不在名单里的 → 实在没有交给宿主 |
 | 名单里有**正在跑**的 | 能，带 `stopActivity: true` | 确认文案多说一句"会停掉正在跑的回答"；0.2 不带它会被拒（`workspace/session-active`），0.1.5 没这个选项、多传无害 |
@@ -1583,8 +1583,25 @@ John 要的是"删除节点"（卡片展开后才露面、要确认）。先定�
 和别的一样灰。`rail.js` 的 `onDelete`：`escapeFrom` 切走 → `api.archive` → 清悬停 → 催一次重拉；
 树上消失靠归档集跟着宿主变，不用自己回显。
 
-第二期（**没做**）：删会话中间的轮 = 撤回。dsh-claude 有 `POST /plugins/dsh-claude/rewind`，原生 provider
-要走 surface replace（dsh-rewind-plugin 的路），两套真相源打架的风险见 NATIVE-BASELINE §4。
+第二期（**已做**，2026-12-23）：删会话中间的轮 = 「删除这一轮」。
+
+- **不删日志，遮 surface**：dsh 日志只追加；用一条空 `system/message` 做 replace carrier
+  （`content: []` 不进模型上下文；宿主 `SystemPromptProjection` 把空 system 节点当休眠），
+  遮掉这一轮提问行到这一轮最后一个 surface 节点（回答 / 工具结果 / developer 更新）。
+  `sourceEventSeqs` 必须完整列出被遮的 surface 节点。模型下一轮、以及以后 resume 出来的
+  `deriveMessages()` 都不再包含这一轮；已在真实 `Session` 上验证。
+- **边界只到 `turn/end` 之前**：没有 `turn/end` 的中止轮用下一轮 `turn/start` 当上界，
+  不连带遮下一轮开始前的 system/developer 更新。
+- **标记**：事件带 `deletedBy: 'dsh-chat-tree'`、`deletedKind: 'turn-delete'`、`deletedTurn`、
+  `deletedPromptSeq`；`foldOutline` 把被遮提问行标 `rewound`，再额外标 `deleted`；
+  `graph.js` 不画 `deleted` 轮，`keyOf` 指到最近活着的祖先，后面的轮和分支接回它。
+- **分支删空归档**：分支自有轮次删空时服务端 `archiveSession(id, {})` 归档分支
+  （和整条支线删除同一个"删除"语义，可恢复）；主线不归档。`statusProbe` 不是空闲
+  （运行中 / 无法确认）拒绝；继承轮、已撤回、已压缩、已删除、无提问行拒绝。
+- **不改**：已 fork 出去的子孙分支里的继承副本；长期记忆插件里已经蒸馏的内容；
+  已压缩摘要里的文本。要清这些得另做。
+- 路由 `POST /turn/delete {id, turn}`；实现在 `src/host/turn-delete.js`；
+  `tests/test-turn-delete.mjs` 钉区间、边界、分支归档与卡片交互。
 
 test-delete.mjs 五个用例钉这张表，test-card.mjs 用例 9 钉交互。
 

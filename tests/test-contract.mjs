@@ -91,7 +91,7 @@ console.log('用例 5：路由 —— index.js 开的路径和浏览器半调的
 	check(hostRoutes.size >= 4, `index.js 里只扫到 ${hostRoutes.size} 条 route() —— 正则没对上写法？`)
 	check(onlyHost.length === 0, `host 开了但浏览器没人调：${onlyHost.join(', ')}`)
 	check(onlyClient.length === 0, `浏览器在调但 host 没开：${onlyClient.join(', ')} —— index.js 里加一条 route(ctx, …)`)
-	const expected = ['/branch/discard', '/branch/merge', '/branch/reopen', '/checkout', '/checkout/resend', '/conversation', '/icon', '/labels', '/outlines', '/quote-ask', '/shape']
+	const expected = ['/branch/discard', '/branch/merge', '/branch/reopen', '/checkout', '/checkout/resend', '/conversation', '/icon', '/labels', '/outlines', '/quote-ask', '/shape', '/turn/delete']
 	check(JSON.stringify([...hostRoutes].sort()) === JSON.stringify(expected), `route() 路径清单变了：${[...hostRoutes].sort().join(' ')}（应含 checkout 四条分支写接口 + 五条旧路由）`)
 	console.log(`  ${[...hostRoutes].sort().join(' ')}`)
 }
