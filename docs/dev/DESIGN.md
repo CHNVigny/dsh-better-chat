@@ -344,9 +344,9 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 
 1. 校验 body（`sessionId` / `anchorSeq` 非负安全整数 / `question` ≤ 8000 / `requestId` ≤ 64）→ `400 checkout/bad-request`。
 2. `requestId` 命中 → `200 {branch, deduped:true}`。
-3. 只读父会话**日志**（不读旁车）：`type==='turn/end' && seq >= anchorSeq` 的第一条 → `atSeq`、`cutTurn`。找不到 → `checkout/anchor-not-found`；`data.reason?.kind !== 'completed'` → `checkout/turn-not-complete`；该轮没有带文本的收尾助手回答 → `checkout/no-answer`；`foldOutline` 后该轮 `rewound` → `checkout/turn-rewound`、`inherited` → `checkout/parent-is-branch`。
-4. 门禁：`isSubagentFork` → `checkout/parent-is-subagent`；`statusProbe` 不是 `idle`（`unknown` 按在跑，fail-closed）→ `checkout/parent-busy`。父是追问分支时允许继续追问，只要切点是它自己的轮次（继承轮次已在第 3 步被拦）。
-5. `ctx.sessionController.fork({sessionId, atSeq})`（失败 / 没返回 sessionId → `502 checkout/fork-failed`）。
+3. 只读父会话**日志**（不读旁车）：`type==='turn/end' && seq >= anchorSeq` 的第一条 → `atSeq`、`cutTurn`。找不到时：若 `anchorSeq` 落在一个还没写 `turn/end` 的轮内 → `checkout/turn-not-complete`；否则 → `checkout/anchor-not-found`。`data.reason?.kind !== 'completed'` → `checkout/turn-not-complete`；该轮没有带文本的收尾助手回答 → `checkout/no-answer`；`foldOutline` 后该轮 `rewound` → `checkout/turn-rewound`、`inherited` → `checkout/parent-is-branch`。
+4. 门禁：`isSubagentFork` → `checkout/parent-is-subagent`。**父会话正在跑新的轮次不拦**——只要切点轮自己已经答完（第 3 步已保证）；正在输出的那轮按第 3 步返回 `checkout/turn-not-complete`。父是追问分支时允许继续追问，只要切点是它自己的轮次（继承轮次已在第 3 步被拦）。
+5. `forkChild`：先按宿主原生 fork 的同步骤自建子会话（写 `parentSession`、seed 到 `atSeq`、`inheritedEventCount = atSeq + 1`），建完把父会话切点前有效的 `team/mode` 用 `agentTeams.setEnabled(child, mode)` 恢复到子会话（否则子会话的工具声明少了 `team_task_*`、历史里却留着这些调用，兼容网关会回 400）。自建做不了时回退 `ctx.sessionController.fork({sessionId, atSeq})`；失败 / 没返回 sessionId → `502 checkout/fork-failed`。
 6. **先写 overlay**（`questionSent:false`，`revision+1`，同步 `lineage.set`）→ 写失败 `500 checkout/overlay-write-failed`，不删已建出的子会话。
 7. dsh-claude 会话在 **prompt 之前**显式补跑一次 `graft(childId, parent, cutTurn, isBusy)`（`agent/created` 时父还没在 overlay 里，接不上）；`parent-busy` 则 `scheduleGraftRetry`；其余失败只 warn + 返回 `200 + warning:'checkout/graft-skipped'`。
 8. `sessionController.prompt({requestId, sessionId: childId, mode:'queue', content:[{type:'text',text:question}]})` → 成功写 `questionSent:true`；失败仍 `200 + warning:'checkout/prompt-failed'`，客户端给「重发」（`POST /checkout/resend`，同 `requestId` 幂等）。
@@ -354,13 +354,13 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 
 ### 引用文本追问（`POST /quote-ask`）
 
-原生选区浮层（`dsh-message-quotes` 的 `uiConversation.interactions`）一次只渲染首个认领动作，没有多动作 API；所以「引用文本追问」由 `src/client/quote-ask.js` 在 `[data-text-interaction-surface]` 上注入第二个按钮（仅助手正文 `assistant-step`、非 `reasoning`、非继承轮次可选；追问分支自有轮次也可以），点开浮层写追问。发送按钮文字用 `--dsw-alias-label-primary-foreground`，深色主题下不会变成白底白字。body `{sessionId, turn, quote, question, requestId}`（均 ≤ 8000/64）；同一 `requestId` 幂等；**同一父会话 + 同一 `cutTurn`（即同一条回复）复用最近的 open 分支**，不同回复各开一条分支；只有已关闭分支时 `409 checkout/branch-closed`（先在分支面板重新打开）；无分支时按该轮 `turn/end.seq` 走与 `/checkout` 相同的 fork/门禁/overlay/graft/prompt 流程，追问文本为 Markdown 引用块（每行 `> `，空行 `>`）加空行后的追问。`prompt` 失败仍 `200 + warning:'checkout/prompt-failed'`，与 `/checkout` 一样可同 `requestId` 重试补发；客户端成功/失败都选中该分支（失败保留浮层和草稿）。`/quote-ask` 的写成功后与 `/checkout` 一样 `bump()`。
+原生选区浮层（`dsh-message-quotes` 的 `uiConversation.interactions`）一次只渲染首个认领动作，没有多动作 API；所以「引用文本追问」由 `src/client/quote-ask.js` 在 `[data-text-interaction-surface]` 上注入第二个按钮（仅助手正文 `assistant-step`、非 `reasoning`、非继承轮次可选；追问分支自有轮次也可以），点开浮层写追问。发送按钮文字用 `--dsw-alias-label-primary-foreground`，深色主题下不会变成白底白字。body `{sessionId, turn, quote, question, requestId}`（均 ≤ 8000/64）；同一 `requestId` 幂等；**同一父会话 + 同一 `cutTurn`（即同一条回复）复用最近的 open 分支**，不同回复各开一条分支；只有已关闭分支时 `409 checkout/branch-closed`（先在分支面板重新打开）；无分支时按该轮 `turn/end.seq` 走与 `/checkout` 相同的 fork/门禁/overlay/graft/prompt 流程（父会话在跑别的轮不拦，这一轮还在输出则 `checkout/turn-not-complete`），追问文本为 Markdown 引用块（每行 `> `，空行 `>`）加空行后的追问。`prompt` 失败仍 `200 + warning:'checkout/prompt-failed'`，与 `/checkout` 一样可同 `requestId` 重试补发；客户端成功/失败都选中该分支（失败保留浮层和草稿）。`/quote-ask` 的写成功后与 `/checkout` 一样 `bump()`。
 
 ### 路由与错误码
 
 新增（全部走 `route()`，鉴权 `connection.requestRejection` fail-closed 503，POST 仅 JSON 且 64 KiB 上限，出错一律 `{error:string}`）：`POST /checkout`、`POST /checkout/resend`、`POST /quote-ask`、`POST /branch/merge`、`POST /branch/discard`、`POST /branch/reopen`。`/outlines` 不新增 GET，只加 `branches` / `merges` / 每会话 `origin` / `delegationDepth` / `checkout` 字段。
 
-错误码格式恒为 `<域>/<原因>`，域只有 `checkout` / `merge`：`checkout/bad-request(400)`、`/session-not-found(404)`、`/branch-not-found(404)`、`/anchor-not-found(409)`、`/turn-not-complete(409)`、`/turn-rewound(409)`、`/no-answer(409)`、`/parent-is-branch(409)`、`/parent-is-subagent(409)`、`/parent-busy(409)`、`/fork-failed(502)`、`/overlay-write-failed(500)`、`/branch-closed(409)`；`checkout/prompt-failed` / `checkout/graft-skipped` 不报错（200 + warning）。`merge/branch-closed(409)`、`/stale(409)`、`/parent-gone(409)`、`/no-nodes(409)`、`/main-busy(409)`、`/inject-unavailable(503)`。
+错误码格式恒为 `<域>/<原因>`，域只有 `checkout` / `merge`：`checkout/bad-request(400)`、`/session-not-found(404)`、`/branch-not-found(404)`、`/anchor-not-found(409)`、`/turn-not-complete(409)`、`/turn-rewound(409)`、`/no-answer(409)`、`/parent-is-branch(409)`、`/parent-is-subagent(409)`、`/fork-failed(502)`、`/overlay-write-failed(500)`、`/branch-closed(409)`；`checkout/prompt-failed` / `checkout/graft-skipped` 不报错（200 + warning）。`merge/branch-closed(409)`、`/stale(409)`、`/parent-gone(409)`、`/no-nodes(409)`、`/main-busy(409)`、`/inject-unavailable(503)`。
 
 ### 并回（merge）
 

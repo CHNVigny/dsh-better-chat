@@ -162,7 +162,7 @@ console.log('用例 5：AskTail —— 普通会话显示追问，分支自有�
 
 console.log('用例 6：askErrorText 错误码 → 人话')
 {
-	check(askErrorText(new Error('checkout/parent-busy')).includes('正在跑'), 'parent-busy')
+	check(askErrorText(new Error('checkout/turn-not-complete')).includes('还没正常答完'), 'turn-not-complete')
 	check(askErrorText(new Error('checkout/parent-is-branch')).includes('继承'), 'parent-is-branch 文案指向继承轮次')
 	check(askErrorText('checkout/parent-is-subagent').includes('不能追问'), 'parent-is-subagent')
 	check(askErrorText(new Error('checkout/turn-not-complete')).includes('还没正常答完'), 'turn-not-complete')

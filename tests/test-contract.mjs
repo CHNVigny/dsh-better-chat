@@ -122,7 +122,7 @@ console.log('用例 5b：/outlines 的增量字段（branches / merges / revisio
 	for (const match of routeSource.matchAll(/warning\s*=\s*'([^']+)'/g)) codes.add(match[1])
 	const badCodes = [...codes].filter((code) => !/^(?:checkout|merge)\/[a-z][a-z-]*$/.test(code))
 	check(badCodes.length === 0, `错误码格式不对（应为 checkout/… 或 merge/…）：${badCodes.join(', ')}`)
-	for (const need of ['checkout/bad-request', 'checkout/anchor-not-found', 'checkout/turn-not-complete', 'checkout/no-answer', 'checkout/turn-rewound', 'checkout/parent-is-branch', 'checkout/parent-is-subagent', 'checkout/parent-busy', 'checkout/graft-skipped', 'merge/inject-unavailable', 'merge/branch-closed', 'merge/stale', 'merge/main-busy']) {
+	for (const need of ['checkout/bad-request', 'checkout/anchor-not-found', 'checkout/turn-not-complete', 'checkout/no-answer', 'checkout/turn-rewound', 'checkout/parent-is-branch', 'checkout/parent-is-subagent', 'checkout/graft-skipped', 'merge/inject-unavailable', 'merge/branch-closed', 'merge/stale', 'merge/main-busy']) {
 		check(codes.has(need), `checkout-routes.js 里少了错误码 ${need}`)
 	}
 	console.log(`  revision/branches/merges 形状 + ${codes.size} 个错误码格式一致`)

@@ -208,6 +208,92 @@ try {
 		check(order.join(',') === 'graft,prompt', '自定义 fork 后时序：graft → prompt')
 	}
 
+	// ---------- 追问分支保留父会话的 Agent Teams 模式 ----------
+	{
+		const teamParent = turnsEvents(2)
+		teamParent.events.splice(4, 0, {
+			type: 'team/mode',
+			seq: 0,
+			time: new Date(0).toISOString(),
+			data: { enabled: true },
+		})
+		for (const [index, event] of teamParent.events.entries()) event.seq = index + 1
+		const host = makeHost({ eventsFor: { parent: teamParent.events }, statusOf: () => 'idle' })
+		const teamCalls = []
+		const childAgent = { id: 'child-agent' }
+		const childIdRef = { value: undefined }
+		host.ctx.get = (name) => {
+			if (name === 'sessionQuery') {
+				return {
+					observeSession: async () => ({
+						header: { id: 'parent', cwd: '/work' },
+						events: teamParent.events,
+						inheritedEventCount: 0,
+						[Symbol.dispose]: () => {},
+					}),
+				}
+			}
+			if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'deepseek', model: 'm' }) }
+			if (name === 'workspaceRegistry') return { list: () => [] }
+			if (name === 'agentTeams') {
+				return {
+					setEnabled: async (agent, enabled) => {
+						teamCalls.push([agent, enabled])
+					},
+				}
+			}
+			return undefined
+		}
+		host.ctx.sessionController.agents = {
+			presetForObservation: () => ({}),
+			composeAgent: async () => ({ agentPreset: 'default' }),
+		}
+		host.ctx.agents.create = async (args) => {
+			childIdRef.value = args.sessionId
+			return { agent: childAgent, dispose: () => {} }
+		}
+		const { routes } = setup(host, { isClaudeSession: () => true })
+		await routes.checkout({ sessionId: 'parent', anchorSeq: 9, question: 'q', requestId: 'req-team' })
+		check(childIdRef.value !== undefined, '父会话开着 Agent Teams 时仍能建出分支')
+		check(teamCalls.length === 1 && teamCalls[0][0] === childAgent && teamCalls[0][1] === true, '把父会话的 Agent Teams 模式恢复给子会话')
+	}
+	{
+		const teamParent = turnsEvents(2)
+		teamParent.events.splice(4, 0, {
+			type: 'team/mode',
+			seq: 0,
+			time: new Date(0).toISOString(),
+			data: { enabled: false },
+		})
+		for (const [index, event] of teamParent.events.entries()) event.seq = index + 1
+		const host = makeHost({ eventsFor: { parent: teamParent.events }, statusOf: () => 'idle' })
+		const teamCalls = []
+		host.ctx.get = (name) => {
+			if (name === 'sessionQuery') {
+				return {
+					observeSession: async () => ({
+						header: { id: 'parent', cwd: '/work' },
+						events: teamParent.events,
+						inheritedEventCount: 0,
+						[Symbol.dispose]: () => {},
+					}),
+				}
+			}
+			if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'deepseek', model: 'm' }) }
+			if (name === 'workspaceRegistry') return { list: () => [] }
+			if (name === 'agentTeams') return { setEnabled: async (agent, enabled) => teamCalls.push(enabled) }
+			return undefined
+		}
+		host.ctx.sessionController.agents = {
+			presetForObservation: () => ({}),
+			composeAgent: async () => ({ agentPreset: 'default' }),
+		}
+		host.ctx.agents.create = async () => ({ agent: { id: 'child-agent' }, dispose: () => {} })
+		const { routes } = setup(host, { isClaudeSession: () => true })
+		await routes.checkout({ sessionId: 'parent', anchorSeq: 9, question: 'q', requestId: 'req-team-off' })
+		check(teamCalls.length === 1 && teamCalls[0] === false, '父会话明确关着 Agent Teams 时给子会话补上关闭状态')
+	}
+
 	// ---------- 非 claude 不补跑 graft ----------
 	{
 		const host = makeHost({ eventsFor: { parent: parent.events, 'child-1': child.events } })
@@ -357,9 +443,27 @@ try {
 		check(c3.read().branches['grand-1']?.parent === 'child-1', '账本里留嵌套分支记录')
 	}
 	{
+		// 父会话在跑新的轮次、但切点轮已经答完：允许开追问。
 		const host = makeHost({ eventsFor: { parent: parent.events, 'child-1': child.events }, statusOf: () => 'running' })
+		const { routes, checkout: c4 } = setup(host)
+		const result = await routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: '父会话还在跑时的追问', requestId: 'running-parent-ok' })
+		check(result.branch?.id === 'child-1', '父会话在跑时照常建分支')
+		check(host.calls.filter(([name]) => name === 'fork').length === 1, '父会话在跑时 fork 一次')
+		check(host.calls.find(([name]) => name === 'prompt')?.[1]?.content?.[0]?.text === '父会话还在跑时的追问', '追问照常发给子会话')
+		check(c4.read().branches['child-1']?.parent === 'parent', '分支账本照常记录')
+	}
+	{
+		// 正在输出的那一轮没有 turn/end：明确拒绝为「没答完」。
+		const running = turnsEvents(2)
+		let seq = running.events[running.events.length - 1].seq
+		const push = (type, data) => running.events.push({ type, seq: ++seq, time: new Date(0).toISOString(), data })
+		push('turn/start', { turn: 3 })
+		push('user/message', { turn: 3, content: [{ type: 'text', text: '问3' }], source: { kind: 'user' } })
+		push('assistant/message', { turn: 3, message: { role: 'assistant', content: [{ type: 'text', text: '答到一半' }] } })
+		const host = makeHost({ eventsFor: { parent: running.events }, statusOf: () => 'running' })
 		const { routes } = setup(host)
-		await expectHttp(routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: 'q', requestId: 'r' }), 409, 'checkout/parent-busy', '父会话在跑时拒绝')
+		await expectHttp(routes.checkout({ sessionId: 'parent', anchorSeq: seq - 1, question: 'q', requestId: 'running-turn-no' }), 409, 'checkout/turn-not-complete', '要分叉的那一轮还没输出完时拒绝')
+		check(host.calls.filter(([name]) => name === 'fork').length === 0, '未答完的轮次不 fork')
 	}
 
 	// ---------- 并发同 requestId：共享一次执行，不重复 fork/prompt ----------

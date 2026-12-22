@@ -22,7 +22,6 @@ import { PendingRow, QUESTION_PREVIEW, ownerTurnNumber, pendingRowsFor, turnOfOw
 export function askErrorText(error) {
 	const code = String((error && error.message) || error || '')
 	const map = {
-		'checkout/parent-busy': '父会话正在跑，等它答完再追问',
 		'checkout/parent-is-branch': '继承来的轮次不能再开追问，去原对话里问',
 		'checkout/parent-is-subagent': '多智能体分叉不能追问',
 		'checkout/turn-not-complete': '这一轮还没正常答完，不能从这儿追问',

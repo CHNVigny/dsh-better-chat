@@ -18,7 +18,7 @@ check(quoteTargetOf({ ...base, inherited: false }) !== null, '分支自有轮次
 check(quoteTargetOf({ ...base, turn: 0 }) === null && quoteTargetOf({ ...base, turn: Number.NaN }) === null, '非法 turn 不能追问')
 check(quoteTargetOf({ ...base, sessionId: '' }) === null, '空 sessionId 不能追问')
 check(quoteTargetOf(null) === null, 'null 信息不能追问')
-check(quoteAskErrorText('checkout/parent-busy') === '父会话正在跑，等它答完再追问', '已知错误码有中文文案')
+check(quoteAskErrorText('checkout/turn-not-complete') === '这一轮还没正常答完，不能从这儿追问', '已知错误码有中文文案')
 check(String(quoteAskErrorText('checkout/whatever')).startsWith('追问失败：'), '未知错误码带前缀')
 check(quoteAskErrorText('') === '追问失败', '空错误有兜底文案')
 

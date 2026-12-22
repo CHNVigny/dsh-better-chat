@@ -3,7 +3,7 @@
  *
  * 路由外壳（鉴权、POST 只收 JSON、64 KiB 上限、出错 `{error}`）全在 `http.js` 的
  * `route()` 里；这里只做业务，出错抛 `HttpError(status, code)`。错误体里的字符串就是
- * 设计稿 §4.4 的 code（例如 `checkout/parent-busy`），人类可读文案由客户端按前缀生成。
+ * 设计稿 §4.4 的 code（例如 `checkout/turn-not-complete`），人类可读文案由客户端按前缀生成。
  *
  * 所有写操作都走 `checkout` 账本（branches.json），**不碰 `shape.json`**。
  */
@@ -29,6 +29,36 @@ export const QUOTE_MAX_CHARS = 8000
 function badRequest(logger, detail) {
 	if (detail !== undefined) logger?.warn?.(`dsh-chat-tree: 请求体不合法（${detail}）`)
 	return new HttpError(400, 'checkout/bad-request')
+}
+
+/**
+ * 把切点之前的 Agent Teams 选择原样带进子会话。
+ *
+ * 原生 fork 只复制事件和 seed 边界：`team/mode` 是继承事件，投影会按
+ * `inheritedEventCount` 忽略它；而 DSH 的 defaultEnabled 只对 startup 会话生效，
+ * 追问分支不是 startup，于是团队工具消失。子会话的历史里又留着一堆
+ * team_task_* 调用，下一轮请求就成了「工具声明里没有、历史里却调过」，
+ * 某些兼容网关（如 hualong-ai）会直接回 400 invalid_request_error。
+ */
+async function restoreTeamMode(ctx, { events, atSeq, inheritedFrom, handle, childId, logger }) {
+	let enabled
+	for (const event of events) {
+		if (event?.seq > atSeq) break
+		if (event?.seq < inheritedFrom) continue
+		if (event?.type === 'team/mode') enabled = event?.data?.enabled === true
+	}
+	if (enabled === undefined) return
+	const teams = typeof ctx.get === 'function' ? ctx.get('agentTeams') : undefined
+	const child = handle?.agent ?? handle
+	if (teams === undefined || typeof teams.setEnabled !== 'function' || child === undefined) {
+		logger?.warn?.(`dsh-chat-tree: 子会话 ${childId} 没恢复 Agent Teams（宿主没有 agentTeams 服务）`)
+		return
+	}
+	try {
+		await teams.setEnabled(child, enabled)
+	} catch (error) {
+		logger?.warn?.(`dsh-chat-tree: 子会话 ${childId} 没恢复 Agent Teams（${String(error?.message ?? error)}）`)
+	}
 }
 
 /**
@@ -79,7 +109,7 @@ async function forkChild(ctx, { sessionId, events, atSeq, logger }) {
 			const composition = await apiAgents.composeAgent(apiAgents.presetForObservation(observation))
 			const selection = defaultModel.currentSelection()
 			childId = `session-${randomUUID()}`
-			await agents.create({
+			const handle = await agents.create({
 				sessionId: childId,
 				seed,
 				inheritedEventCount: atSeq + 1,
@@ -93,6 +123,14 @@ async function forkChild(ctx, { sessionId, events, atSeq, logger }) {
 				setup: composition.setup,
 			})
 			created = true
+			await restoreTeamMode(ctx, {
+				events: seed,
+				atSeq,
+				inheritedFrom: observation.inheritedEventCount ?? 0,
+				handle,
+				childId,
+				logger,
+			})
 			const workspaces = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry')?.list?.() ?? [] : []
 			const workspace = workspaces.find((item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
 			if (workspace !== undefined && typeof workspace.attachSession === 'function') {
@@ -231,21 +269,28 @@ export function createCheckoutRoutes(ctx, deps) {
 			logger?.warn?.(`dsh-chat-tree: 读父会话日志失败 ${sessionId}（${String(error?.message ?? error)}）`)
 			throw new HttpError(404, 'checkout/session-not-found')
 		}
+		const outline = foldOutline(events)
 		const end = events.find((event) => event !== null && typeof event === 'object' && event.type === 'turn/end' && typeof event.seq === 'number' && event.seq >= anchorSeq)
-		if (end === undefined) throw new HttpError(409, 'checkout/anchor-not-found')
+		if (end === undefined) {
+			// 切点所在的那一轮还在输出（没有 turn/end）：明确说「没答完」，不是日志里找不到锚点。
+			const pending = outline.turns.find(
+				(entry) => entry !== null && typeof entry === 'object' && Number.isSafeInteger(entry.seq) && entry.seq <= anchorSeq && (entry.endSeq === undefined || anchorSeq <= entry.endSeq),
+			)
+			if (pending !== undefined && pending.done !== true) throw new HttpError(409, 'checkout/turn-not-complete')
+			throw new HttpError(409, 'checkout/anchor-not-found')
+		}
 		const cutTurn = end.data?.turn ?? end.turn
 		if (!Number.isSafeInteger(cutTurn) || cutTurn < 1) throw new HttpError(409, 'checkout/anchor-not-found')
 		if (end.data?.reason?.kind !== 'completed') throw new HttpError(409, 'checkout/turn-not-complete')
 		if (extractTurnConclusion(events, cutTurn) === undefined) throw new HttpError(409, 'checkout/no-answer')
-		const outline = foldOutline(events)
 		const turnEntry = outline.turns.find((entry) => entry.turn === cutTurn)
 		if (turnEntry?.rewound === true) throw new HttpError(409, 'checkout/turn-rewound')
 		// 继承来的轮次不属于当前会话，不能拿它的回答当切点；自己在本分支里问出来的轮次可以继续开追问。
 		if (turnEntry?.inherited === true) throw new HttpError(409, 'checkout/parent-is-branch')
 
-		// 4. 门禁。追问分支里允许继续追问（嵌套分支），只要切点是它自己的轮次。
+		// 4. 门禁。父会话可以继续在跑：只要求切点轮已经答完（第 3 步已校验）。
+		//    追问分支里允许继续追问（嵌套分支），只要切点是它自己的轮次。
 		if (isSubagentFork(header)) throw new HttpError(409, 'checkout/parent-is-subagent')
-		if (status(sessionId) !== 'idle') throw new HttpError(409, 'checkout/parent-busy')
 
 		// 5. 建 fork 子会话（带上 parentSession，bili 继承压缩态用）。
 		const controller = ctx.sessionController
@@ -626,11 +671,16 @@ export function createCheckoutRoutes(ctx, deps) {
 			logger?.warn?.(`dsh-chat-tree: 读父会话日志失败 ${sessionId}（${String(error?.message ?? error)}）`)
 			throw new HttpError(404, 'checkout/session-not-found')
 		}
+		const outline = foldOutline(events)
 		const end = events.find((event) => event !== null && typeof event === 'object' && event.type === 'turn/end' && (event.data?.turn ?? event.turn) === turn)
-		if (end === undefined) throw new HttpError(409, 'checkout/anchor-not-found')
+		if (end === undefined) {
+			// 这一轮还在输出（没有 turn/end）：与 /checkout 一样报「没答完」。
+			const pending = outline.turns.find((entry) => entry !== null && typeof entry === 'object' && entry.turn === turn)
+			if (pending !== undefined && pending.done !== true) throw new HttpError(409, 'checkout/turn-not-complete')
+			throw new HttpError(409, 'checkout/anchor-not-found')
+		}
 		if (end.data?.reason?.kind !== 'completed') throw new HttpError(409, 'checkout/turn-not-complete')
 		if (extractTurnConclusion(events, turn) === undefined) throw new HttpError(409, 'checkout/no-answer')
-		const outline = foldOutline(events)
 		const turnEntry = outline.turns.find((entry) => entry.turn === turn)
 		if (turnEntry?.rewound === true) throw new HttpError(409, 'checkout/turn-rewound')
 		if (turnEntry?.inherited === true) throw new HttpError(409, 'checkout/parent-is-branch')
@@ -649,8 +699,7 @@ export function createCheckoutRoutes(ctx, deps) {
 		if (reused !== undefined) return await promptQuoteBranch(reused.id, requestId, text, true)
 		if (related.length > 0) throw new HttpError(409, 'checkout/branch-closed')
 
-		// 新开分支前要求父会话空闲（与 /checkout 一致）。
-		if (status(sessionId) !== 'idle') throw new HttpError(409, 'checkout/parent-busy')
+		// 父会话正在跑新的轮次不影响：这一轮已经答完（上面已校验），照常开分支。
 		const controller = ctx.sessionController
 		let atSeq = end.seq
 		const childId = await forkChild(ctx, { sessionId, events, atSeq, logger })

@@ -158,15 +158,24 @@ try {
 		check(retried.branch?.questionSent === true && host.calls.filter(([name]) => name === 'prompt').length === 2, '重试补发 prompt 并标记 questionSent')
 	}
 
-	// 父会话忙碌：新分支拒绝（复用已有分支不受此限）。
+	// 父会话忙碌：切点轮已答完时照常新开引用追问。
 	{
 		const host = makeHost({ eventsFor: { parent }, statusOf: () => 'running' })
 		const { routes } = setup(host)
+		const result = await routes.quoteAsk({ sessionId: 'parent', turn: 1, quote: '答1', question: 'q', requestId: 'b-1' })
+		check(result.branch?.id === 'child-1', '父会话在跑时照常开引用追问分支')
+		check(host.calls.find(([name]) => name === 'prompt')?.[1]?.content?.[0]?.text === '> 答1\n\nq', '引用追问照常发送')
+	}
+	// 正在输出的轮次：拒绝为新分支，并明确是「没答完」。
+	{
+		const running = turnsEvents(2)
+		const host = makeHost({ eventsFor: { parent: [...running, { type: 'turn/start', seq: 9, time: new Date(0).toISOString(), data: { turn: 3 } }] }, statusOf: () => 'running' })
+		const { routes } = setup(host)
 		await expectHttp(
-			routes.quoteAsk({ sessionId: 'parent', turn: 1, quote: '答1', question: 'q', requestId: 'b-1' }),
+			routes.quoteAsk({ sessionId: 'parent', turn: 3, quote: '还没写完', question: 'q', requestId: 'b-2' }),
 			409,
-			'checkout/parent-busy',
-			'父会话在跑时新开引用追问',
+			'checkout/turn-not-complete',
+			'正在输出的轮次不能引用追问',
 		)
 	}
 

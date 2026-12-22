@@ -86,7 +86,7 @@ try {
 	// 4. checkout 失败（没建出分支）不选任何分支
 	checkoutStore.publish(baseOutlines([]), '/x')
 	paneStore.reset()
-	card = mount(h(AskTail, { sessionId: 'P', seq: 15, api: { checkout: async () => { throw new Error('checkout/parent-busy') } } }))
+	card = mount(h(AskTail, { sessionId: 'P', seq: 15, api: { checkout: async () => { throw new Error('checkout/turn-not-complete') } } }))
 	await tick(5)
 	card.fire(buttonsWithText(card, '追问')[0], 'onClick', { stopPropagation() {} })
 	await tick(5)
@@ -95,7 +95,7 @@ try {
 	card.fire(buttonsWithText(card, '发送追问')[0], 'onClick', { stopPropagation() {} })
 	await tick(10)
 	check(paneStore.getState().sessionId === null, `checkout 失败不该选中分支，实际 ${paneStore.getState().sessionId}`)
-	check(card.find((el) => String(el.textContent || '').includes('父会话正在跑')) !== undefined, '失败该在原地显示错误文案')
+	check(card.find((el) => String(el.textContent || '').includes('还没正常答完')) !== undefined, '失败该在原地显示错误文案')
 	card.unmount()
 	card = undefined
 
