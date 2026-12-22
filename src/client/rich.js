@@ -5,9 +5,10 @@
  */
 import { h, react, primitives } from './runtime.js'
 import { GENUI_SURFACE, genuiHost, genuiSurface } from './genui-host.js'
+import { markdownComponentOf } from './markdown.js'
 
 /** 宿主主聊天的 MarkdownText（`@deepseek-ai/dsh-client-ui-primitives`）。 */
-const MarkdownText = primitives && typeof primitives.MarkdownText === 'function' ? primitives.MarkdownText : undefined
+const MarkdownText = markdownComponentOf(primitives)
 
 /** 是否拿到了 MarkdownText —— 没拿到时面板仍走纯文本。 */
 export const markdownAvailable = MarkdownText !== undefined

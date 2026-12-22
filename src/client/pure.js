@@ -125,6 +125,7 @@ import { BANDS, FIELDS, LAYERS, ROWS, SCALES, STEPS, VISIBLE, bandText, hexOf, i
 import { isDark } from './theme.js'
 import { NO_ZOOM, TAPPABLE, hasHover, overRail, tapNext } from './pointer.js'
 import { GENUI_SURFACE, createGenuiHost, genuiHost, genuiSurface } from './genui-host.js'
+import { markdownComponentOf } from './markdown.js'
 
 export const __pure = {
 	// 选树、归组、节点上能做什么
@@ -184,6 +185,8 @@ export const __pure = {
 	Detail, BranchMergePanel, checkoutErrorText, NameField, FavIconRow, HexField, MergeList, SettingsCard, Rail,
 	// genui 缩略图适配口：adapter 登记、surface 构造
 	GENUI_SURFACE, createGenuiHost, genuiHost, genuiSurface,
+	// 缩略图富回答：宿主 MarkdownText 是 memo 组件对象，不能按 typeof function 认
+	markdownComponentOf,
 	// 右侧分支面板
 	BranchPane, highlightParts, searchTurns, useConversation, usePane, clearConversationCache, CONVERSATION_CACHE_MAX, paneStore,
 	subViewOf, subConversationsOf, openTargetOf, BranchesTab,

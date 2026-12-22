@@ -4387,6 +4387,27 @@ window.__ModuleLoader__.load({
 			}
 		}
 
+		// ===== markdown.js =============================================
+
+		/**
+		 * 缩略面板复用宿主 Markdown 渲染器时，对 `@deepseek-ai/dsh-client-ui-primitives`
+		 * 的导出做类型判定。
+		 *
+		 * ⚠️ 宿主的 MarkdownText 是 `React.memo(...)` 包出来的组件对象，`typeof` 是
+		 * `object` 不是 `function`。不能按 `typeof === 'function'` 猜组件 —— 那会让
+		 * 真宿主里永远拿不到 MarkdownText，缩略图全退回纯文本。
+		 */
+
+		/**
+		 * 从宿主 primitives 模块里挑出 MarkdownText。
+		 * @param module - `@deepseek-ai/dsh-client-ui-primitives` 的导出对象
+		 * @returns MarkdownText 组件（函数、memo 对象或未定义的任何非空组件），或 undefined
+		 */
+		function markdownComponentOf(module) {
+			const component = module && typeof module === 'object' ? module.MarkdownText : undefined
+			return component === undefined || component === null ? undefined : component
+		}
+
 		// ===== rich.js =================================================
 
 		/**
@@ -4396,7 +4417,7 @@ window.__ModuleLoader__.load({
 		 */
 
 		/** 宿主主聊天的 MarkdownText（`@deepseek-ai/dsh-client-ui-primitives`）。 */
-		const MarkdownText = primitives && typeof primitives.MarkdownText === 'function' ? primitives.MarkdownText : undefined
+		const MarkdownText = markdownComponentOf(primitives)
 
 		/** 是否拿到了 MarkdownText —— 没拿到时面板仍走纯文本。 */
 		const markdownAvailable = MarkdownText !== undefined
@@ -9741,6 +9762,8 @@ window.__ModuleLoader__.load({
 			Detail, BranchMergePanel, checkoutErrorText, NameField, FavIconRow, HexField, MergeList, SettingsCard, Rail,
 			// genui 缩略图适配口：adapter 登记、surface 构造
 			GENUI_SURFACE, createGenuiHost, genuiHost, genuiSurface,
+			// 缩略图富回答：宿主 MarkdownText 是 memo 组件对象，不能按 typeof function 认
+			markdownComponentOf,
 			// 右侧分支面板
 			BranchPane, highlightParts, searchTurns, useConversation, usePane, clearConversationCache, CONVERSATION_CACHE_MAX, paneStore,
 			subViewOf, subConversationsOf, openTargetOf, BranchesTab,

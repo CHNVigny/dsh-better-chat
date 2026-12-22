@@ -80,6 +80,7 @@ npm test          # 先构建再跑全部测试脚本
 | `pane-store.js` | 右侧分支面板的选中状态（`select` / `dismiss` / `reset` / 订阅） |
 | `pane.js` | 右侧缩略面板 `BranchPane`（分支 / 当前会话、面板内搜索与高亮）与 `useConversation`（拉 `GET /conversation`、缓存、关闭/重试） |
 | `genui-host.js` | 给 genui 的通用 sidechat 适配口：`genuiSidechat` 服务、adapter 登记、`genuiSurface` 构造（纯逻辑，可离线测） |
+| `markdown.js` | 判定宿主 `MarkdownText` 组件（memo/forwardRef 也是对象，不能按 `typeof function` 认） |
 | `rich.js` | `RichAnswer`：缩略面板里用宿主 `MarkdownText` 渲染已完成回答，并把 `data-genui-surface` 根交给 genui adapter 接管 `dsh-ui` 围栏 |
 | `hooks.js` | 量聊天区、跟踪当前轮次、订阅宿主快照、拉大纲、`useCheckout` |
 | `bs-branches.js` | better-sidebar（可选插件）的「子对话」页签：列当前树的追问/分支/子代理，点一条跳过去（没装该插件就不露面） |

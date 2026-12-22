@@ -56,6 +56,7 @@ const PARTS = [
 	'pane-store.js',
 	'pane.js',
 	'genui-host.js',
+	'markdown.js',
 	'rich.js',
 	'hooks.js',
 	'bs-branches.js',
