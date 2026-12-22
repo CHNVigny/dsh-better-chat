@@ -126,6 +126,12 @@ export const RAIL_MARK = 'data-dsh-chat-tree-rail'
  * @param probe - `(x, y) => 那个位置最上面的元素`，一般就是 document.elementFromPoint
  * @returns 是否被盖住
  */
+// 自家浮层的标记：`isCovered` 打探针时认出"压在上面的是我自己"，不算被别的插件盖住。
+// ⚠️ 必须包含树、详情卡、分支面板和分隔线手柄全部几层：只豁免树的话，带子拖宽到
+//    面板盖住 0.35/0.65 探针时，`useChatBox` 会判成"聊天被盖住"→ 卸载树和面板 →
+//    下一帧又判没盖住 → 装回来，界面就以轮询节奏来回闪。
+const OWN_SELECTOR = `[${RAIL_MARK}],[data-dsh-chat-tree-pane],[data-dsh-chat-tree-card],[data-dsh-chat-tree-handle]`
+
 export function isCovered(el, probe) {
 	const rect = el.getBoundingClientRect()
 	if (rect.width < 1 || rect.height < 1) return true
@@ -133,8 +139,8 @@ export function isCovered(el, probe) {
 		for (const fy of [0.3, 0.7]) {
 			const hit = probe(rect.left + rect.width * fx, rect.top + rect.height * fy)
 			if (hit === null || hit === undefined) continue // 点落到视口外了，这一枪不算数
-			// 自己人不算遮挡：导轨可能正好压在探针上，那会来回闪
-			if (typeof hit.closest === 'function' && hit.closest(`[${RAIL_MARK}]`) !== null) return false
+			// 自己人不算遮挡：导轨/面板/卡片/手柄可能正好压在探针上，判成遮挡会来回闪
+			if (typeof hit.closest === 'function' && hit.closest(OWN_SELECTOR) !== null) return false
 			if (el.contains(hit) || hit.contains(el)) return false
 		}
 	}

@@ -79,11 +79,12 @@ console.log('用例 2：可写时每一项都在；默认读数是 18 层')
 	const store = fakeStore()
 	const card = open(store)
 	check(card.find((el) => el.props.role === 'status') === undefined, '可写时不该有"不可写"那行')
-	for (const label of ['显示范围', '节点大小', '侧栏按对话折叠', ...ROWS.map((row) => row.label)]) {
+	for (const label of ['显示范围', '节点大小', ...ROWS.map((row) => row.label)]) {
 		check(card.byText(label) !== undefined, `设置卡上该有「${label}」这一项`)
 	}
 	check(card.byText('18 层') !== undefined, '显示范围默认读数该是 18 层（按层数）')
 	// 三根滑杆：按层数、按步数、节点大小
+	check(card.byText('侧栏按对话折叠') === undefined, '退役的侧栏折叠开关不该出现在设置卡上')
 	const sliders = ranges(card)
 	check(sliders.length === 4, `该有 4 根滑杆（层数 / 步数 / 大小 / 占位），实际 ${sliders.length}`)
 	check(Number(sliders[0].props.max) === LAYERS.length - 1 && Number(sliders[1].props.max) === STEPS.length - 1, '两根范围滑杆的档数该等于档位表长度')
@@ -125,10 +126,7 @@ console.log('用例 3：滑杆 / 量法按钮 / 开关写的是对的字段和�
 
 	store.writes.length = 0
 	const toggle = card.find((el) => el.props.role === 'switch')
-	check(toggle !== undefined && toggle.props['aria-checked'] === true, '侧栏折叠的开关默认该是开的')
-	card.fire(toggle, 'onClick')
-	await tick()
-	check(store.writes.some((one) => one[1] === 'sidebarFold' && one[2] === false), '点开关该写 sidebarFold=false')
+	check(toggle === undefined, '侧栏折叠开关已退役，设置页不该再显示它')
 	card.unmount()
 }
 
@@ -175,6 +173,19 @@ console.log('用例 5：色值框和形状格子写的是这一行的字段')
 	check(store.writes.some((one) => one[1] === ROWS[0].shape && one[2] === 'diamond'), `点 diamond 该写 ${ROWS[0].shape}=diamond`)
 	// 收藏那一行多一格 star
 	check(card.byTitle('star') !== undefined, '收藏那一行该有 star 这一格')
+	card.unmount()
+}
+
+// ===== 第 7 步：用例 6 =====
+console.log('用例 6：拖分隔线存的任意像素值（不是 20 的整档）读数显示真实值，滑杆停在最近一档')
+{
+	const values = Object.fromEntries(FIELDS.map((spec) => [spec.field, spec.fallback]))
+	values.railBand = 1152
+	const store = fakeStore({ values })
+	const card = open(store)
+	check(card.byText('1152px') !== undefined, '读数应显示真实值 1152px（不能因 indexOf=-1 显示成不占位/0px）')
+	const band = ranges(card)[3]
+	check(band !== undefined && Number(band.props.value) === pure.BANDS.indexOf(1160), `滑杆应停在最近的一档 1160（index=${pure.BANDS.indexOf(1160)}），实际 ${band && band.props.value}`)
 	card.unmount()
 }
 

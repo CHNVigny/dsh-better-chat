@@ -14,6 +14,7 @@
  * 真进不来的只剩直接 fetch 的那几处（net.js 会在 node 里没有 fetch 时抛）。
  */
 import { BAND, C, DEPTH, RADIUS, SCALE, SETTINGS_NS, Z, scaleZ } from './const.js'
+import { quoteTargetOf, quoteAskErrorText } from './quote-ask.js'
 import {
 	branchAction,
 	blockedWhy,
@@ -47,9 +48,8 @@ import { buildGraph } from './graph.js'
 import { branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked } from './fork-kind.js'
 import { branchesList, checkoutStore, mergesList } from './checkout-store.js'
 import { PendingRow, ownsLastTurn, pendingRowsFor, pendingText } from './pending-row.js'
-import { AskTail, askErrorText } from './tail-ask.js'
-import { OPEN_KEY, foldHeads, foldRows, nextOpen, readOpenTrees, writeOpenTrees } from './fold.js'
-import { FOLD_ATTR, FOLD_BUTTON, applyFold, clearFold, foldReport, sessionIdOf, unitOf } from './sidebar.js'
+import { AskTail, MergedTail, askErrorText, mergedTailItems } from './tail-ask.js'
+import { FOLD_ATTR, FOLD_BUTTON, applyFold, branchIdsOf, clearFold, foldReport, sessionIdOf, unitOf, useSidebarHide } from './sidebar.js'
 import { FADE, anchorNode, elide, fisheye, layersAway, stepsAway } from './elide.js'
 import {
 	CUSTOM,
@@ -112,15 +112,19 @@ import {
 	starPoly,
 	starSkin,
 } from './shapes.js'
-import { CARD_GAP, MIN_RUN, bandWidth, boxShift, cardAnchor, edgeOrder, hoverNext, nodeAt, railLayout, railRight, railRoom, reachFor, rowSlots, segments, shrinkToLane, trimRuns } from './geometry.js'
+import { CARD_GAP, MIN_BRANCH_LANE, MIN_RUN, PANE_EMPTY_MIN, PANE_MIN, bandWidth, boxShift, cardAnchor, edgeOrder, hoverNext, nodeAt, railLayout, railRight, railRoom, reachFor, rowSlots, segments, shrinkToLane, trimRuns } from './geometry.js'
 import { PIN_SETTLE_MS, PIN_SLACK, RAIL_MARK, READ_ANIM, READ_FADE_MS, READ_HOLD_MS, READ_MELT_MS, STAR_ANIM, installBand, STAR_ANIM_MS, contentRightOf, isCovered, isRewindPending, listStamp, otherViewShown, nextReadBoundary, nudgePin, pickActiveTurn, pinActiveTurn, pinnedTurn, readAnimation, readPhase, rewindRetryDelay, runningCount, settleDelay, settlePin, starAnimation, tagOutlines, unpinActiveTurn, watchViewport } from './hooks.js'
 import { isColor, nextFavColors, nextFavIcons, nextFavorites, readFavColors, readFavIcons, readFavorites, readLabels, writeFavColor, writeFavIcon, writeFavorite, writeLabel } from './labels.js'
 import { BranchMergePanel, CARD_MARK, Detail, FAV_COLORS, FAV_DROP, FAV_SHAPES, FavIconRow, GAP, HexField, LEAVE_MS, MergeList, NameField, PICK, checkoutErrorText, clampGlyph, favSwatch, isComposingKey, isDirty, keepsCard, shouldRefocus } from './ui-detail.js'
 import { SettingsCard } from './ui-settings.js'
+import { BranchesTab, openTargetOf, subConversationsOf, subViewOf } from './bs-branches.js'
 import { Rail } from './rail.js'
+import { paneStore } from './pane-store.js'
+import { BranchPane, clearConversationCache, highlightParts, searchTurns, useConversation, usePane, CONVERSATION_CACHE_MAX } from './pane.js'
 import { BANDS, FIELDS, LAYERS, ROWS, SCALES, STEPS, VISIBLE, bandText, hexOf, isHex, isMode, layerText, scaleText, settingsStore, stepText, themeFrom, visibleRange } from './settings-model.js'
 import { isDark } from './theme.js'
 import { NO_ZOOM, TAPPABLE, hasHover, overRail, tapNext } from './pointer.js'
+import { GENUI_SURFACE, createGenuiHost, genuiHost, genuiSurface } from './genui-host.js'
 
 export const __pure = {
 	// 选树、归组、节点上能做什么
@@ -133,10 +137,11 @@ export const __pure = {
 	// 图
 	buildGraph, elide, fisheye, FADE, anchorNode,
 	// 追问分支：分叉种类、共享刷新 store、占位行 / 尾部入口
-	branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, askErrorText,
+	branchKindOf, isSubagentFork, checkoutBadgeOf, branchBadgeOf, isTreeActionBlocked, branchesList, mergesList, checkoutStore, ownsLastTurn, pendingRowsFor, pendingText, PendingRow, AskTail, MergedTail, askErrorText, mergedTailItems,
+	// 选中文字引用追问：目标判定与错误文案
+	quoteTargetOf, quoteAskErrorText,
 	// 左侧会话列表怎么折：算座位的纯函数，以及往宿主行上贴记号的那半（测试用假 DOM 喂它）
-	foldHeads, foldRows, nextOpen, readOpenTrees, writeOpenTrees, OPEN_KEY,
-	applyFold, clearFold, foldReport, sessionIdOf, unitOf, FOLD_ATTR, FOLD_BUTTON,
+	applyFold, clearFold, foldReport, FOLD_ATTR, FOLD_BUTTON, branchIdsOf, sessionIdOf, unitOf, useSidebarHide,
 	// 画
 	dotStyle, inkOf, fade, shapeSpec, shapeOf, shapeBox, drawnWidth, shapeHeight, polyPoints, polyProps, roleOf, dashedOf, dotSizeOf,
 	// 形状怎么算出来的：面积、按面积配齐的放大倍数、正 n 边形、十字
@@ -177,4 +182,10 @@ export const __pure = {
 	VISIBLE, isMode, visibleRange, stepsAway, layersAway,
 	// 组件：离线测试用 react-lite 挂起来测交互（tests/test-card.mjs 是例子）
 	Detail, BranchMergePanel, checkoutErrorText, NameField, FavIconRow, HexField, MergeList, SettingsCard, Rail,
+	// genui 缩略图适配口：adapter 登记、surface 构造
+	GENUI_SURFACE, createGenuiHost, genuiHost, genuiSurface,
+	// 右侧分支面板
+	BranchPane, highlightParts, searchTurns, useConversation, usePane, clearConversationCache, CONVERSATION_CACHE_MAX, paneStore,
+	subViewOf, subConversationsOf, openTargetOf, BranchesTab,
+	MIN_BRANCH_LANE, PANE_MIN, PANE_EMPTY_MIN,
 }

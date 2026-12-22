@@ -10,15 +10,17 @@ import { buildGraph } from './graph.js'
 import { installDiagnostics } from './diagnose.js'
 import { anchorNode, elide, fisheye } from './elide.js'
 import { GLYPH_RADIUS, dashedOf, dotInside, dotSizeOf, dotStyle, drawnWidth, fade, favShape, glyphSpanFor, inkOf, shapeHeight, shapeOf, starSkin } from './shapes.js'
-import { bandWidth, boxShift, cardAnchor, edgeOrder, hoverNext, nodeAt, railLayout, railRight, railRoom, reachFor, rowSlots, segments, shrinkToLane, trimRuns } from './geometry.js'
+import { MIN_BRANCH_LANE, PANE_EMPTY_MIN, PANE_MIN, bandWidth, boxShift, cardAnchor, edgeOrder, hoverNext, nodeAt, railLayout, railRight, railRoom, reachFor, rowSlots, segments, shrinkToLane, trimRuns } from './geometry.js'
 import { RAIL_MARK, STAR_ANIM_MS, hideNativeRail, installBand, installStarAnimation, nextReadBoundary, readAnimation, readPhase, starAnimation, unpinActiveTurn, useActiveTurn, useChatBox, useObservable, useOutlines } from './hooks.js'
 import { useColorScheme } from './theme.js'
-import { foldReport, useSidebarFold } from './sidebar.js'
+import { foldReport, useSidebarHide } from './sidebar.js'
 import { TAPPABLE, overRail, tapNext, useHover } from './pointer.js'
 import { themeFrom, visibleRange } from './settings-model.js'
 import { Detail } from './ui-detail.js'
 import { checkoutStore, branchesList } from './checkout-store.js'
 import { branchBadgeOf, isSubagentFork } from './fork-kind.js'
+import { paneStore } from './pane-store.js'
+import { BranchPane, usePane } from './pane.js'
 
 /** 树本体。 */
 export function Rail(props) {
@@ -46,14 +48,36 @@ export function Rail(props) {
 	// 0.1.5 直接给 current，0.2 要从列表项的 retainedBy 里找（tree.js 的 currentOf）
 	const current = currentOf(listState)
 	const cwd = current && listState.byId[current] ? listState.byId[current].cwd : undefined
+	// 左栏：只把 checkout 分支会话行藏起来（不折叠、不插箭头）
+	useSidebarHide()
+	// 右侧分支面板的选中状态
+	const pane = usePane()
 	// 点击跳转钉住的那一轮只在本会话里有意义：换了会话就解钉。
 	// （jump 自己也会换会话：它是 open 之后隔了 loadThrough + 60ms 才钉，这条效果早就跑完了，不会把它解掉。）
 	react.useEffect(() => unpinActiveTurn(), [current])
+	// 换了当前会话：面板的自动选中也要清掉，让下面那条效果按新树重新选。
+	react.useEffect(() => paneStore.reset(), [current])
+	// 纵向滚动：换了会话先回到树的顶部（头），别把上一条会话滚到的位置带过来。
+	const [railScroll, setRailScroll] = react.useState(0)
+	react.useEffect(() => { setRailScroll(0) }, [current])
 	const [echo, setEcho] = react.useState(undefined)
 	// 共享刷新信号（checkoutStore.bump）：树和尾部条目走同一次重拉
 	const outlines = useOutlines(cwd, listState, 0)
 	// 服务端答复一到就让位给它；回显只用来填补这一两百毫秒
 	react.useEffect(() => setEcho(undefined), [outlines])
+	// 这一帧树上的分支摘要（在早退之后填）。effect 放在早退之前，所以用 ref 把最新的递过去。
+	const branchInfo = react.useRef(null)
+	branchInfo.current = null
+	react.useEffect(() => {
+		const info = branchInfo.current
+		const st = paneStore.getState()
+		if (info === null || st.hidden) return
+		// 只有还没选过（刚切进这个会话，reset 已把它清成 null）才替用户选默认分支；
+		// 用户已经选过（tail-ask 刚 select 的新分支还没进旧大纲也算）就绝不改回去。
+		if (st.sessionId !== null) return
+		if (info.defaultId === null) return
+		paneStore.select(info.defaultId, info.defaultTurn)
+	}, [pane.sessionId, pane.hidden, outlines, echo, current, listState])
 	/**
 	 * 改树形：先本地回显（点下去立刻见效），再催一次重拉对齐服务端。
 	 * 重复点是安全的 —— host 那边 detached 是个集合，同一个节点加两次等于加一次。
@@ -101,6 +125,14 @@ export function Rail(props) {
 	const closeTimer = react.useRef(0)
 	// 鼠标此刻真正在哪。关卡片前拿它复核一次 —— 见下面 release 那段。
 	const pointer = react.useRef(null)
+	// 纵向滚动相关的 ref：滚轮监听只挂一次，靠 ref 读最新的可滚距离/视口高度；
+	// panRef 装着正在拖树的 pointer 手势（pointerdown 在树上，move/up 挂 document）。
+	const railScrollMaxRef = react.useRef(0)
+	const railViewportRef = react.useRef(0)
+	const panRef = react.useRef(null)
+	const suppressClick = react.useRef(false)
+	const suppressTimer = react.useRef(0)
+	const panStopRef = react.useRef(null)
 	// 导轨最外层。触摸设备判"戳到外面了吗"和上面那次复核都要用它。
 	const shellRef = react.useRef(null)
 	// 卡片自己说"现在锁住"（名字改了还没定夺）。锁住期间**既不关也不换点** ——
@@ -113,14 +145,10 @@ export function Rail(props) {
 	const onLock = react.useCallback((value) => { locked.current = value === true }, [])
 	// 「按住」= 别关卡片，**也别换目标**。
 	//
-	// ⚠️ restTimer 这一下是后补的，别删。卡片如今贴着点放（见 cardAnchor），会压在
-	//    导轨的横向范围里；而卡片是**导轨那个 div 的子元素**，它上面的 mousemove 会
-	//    冒泡到下面那个 hover intent。鼠标从点走向卡片的最后一下 mousemove 已经把
-	//    restTimer 按 restMs 起了表，指针随后进了卡片就再没有 mousemove 来撤它 ——
-	//    表照响，hover 换到别的点，**卡片从指针底下挪走**，这一下就点到了底下那个点。
+	// ⚠️ restTimer 这一下是后补的，别删。卡片现在画在文档层（portal，见 cardAnchor），
+	//    但鼠标从点走向卡片时仍会经过导轨的横向范围；卡片那边有 onMouseMove 阻止冒泡，
+	//    这条管住"还没进卡片之前已经起了的表"——指针离开节点后 hover intent 不该换目标。
 	//    John 报的原话是"鼠标已经在卡片上了，结果点到了卡片下的另一个结点，永远点不到卡片"。
-	//    卡片那边还配了一条 onMouseMove 阻止冒泡，两条缺一不可：那条管住"进去之后"，
-	//    这条管住"进去之前已经起了的表"。
 	const hold = react.useCallback(() => {
 		clearTimeout(closeTimer.current)
 		clearTimeout(restTimer.current)
@@ -153,7 +181,13 @@ export function Rail(props) {
 	const bandWant = bandDrag !== null ? bandDrag : Number.isFinite(tuned.railBand) ? tuned.railBand : BAND.fallback
 	const band = bandWidth(bandWant, box === undefined ? undefined : box.width)
 	const bandOn = box !== undefined && !!listState && !!current
-	react.useEffect(() => (bandOn && band > 0 ? installBand(band) : undefined), [band, bandOn])
+	// 实际垫给宿主的宽度（带面板时比 band 更宽，见下面 bandEff）。同样用 ref 把早退之后算出的值递出来。
+	const bandEffRef = react.useRef(0)
+	bandEffRef.current = 0
+	react.useEffect(() => {
+		const px = bandEffRef.current
+		return bandOn && px > 0 ? installBand(px) : undefined
+	}, [bandOn, band, pane.hidden, pane.sessionId, outlines, echo, current, tick, readTick, box, scale, activeTurn, tuned])
 	const release = react.useCallback(() => {
 		if (locked.current) return
 		// ⚠️ 触摸设备上这条**整个不能跑**。手指没有"移开"这个状态，可 iOS 在别处一戳
@@ -189,6 +223,33 @@ export function Rail(props) {
 		document.addEventListener('mousemove', track, { passive: true, capture: true })
 		return () => document.removeEventListener('mousemove', track, true)
 	}, [])
+	// 滚轮滚树：只有鼠标在导轨里、而且树确实超出一屏时才拦（否则让滚轮照常滚聊天）。
+	// 挂 document 捕获阶段，避免被 React 的 passive wheel 监听抢在前面滚走聊天区；
+	// 行数/视口高度每次渲染写进 ref，所以监听只挂一次也不会读到旧值。
+	react.useEffect(() => {
+		if (typeof document === 'undefined') return undefined
+		const onWheel = (event) => {
+			const shell = shellRef.current
+			const max = railScrollMaxRef.current
+			if (shell === null || !(max > 0)) return
+			const target = event.target
+			if (target === null || target === undefined || typeof shell.contains !== 'function' || !shell.contains(target)) return
+			event.preventDefault()
+			const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? railViewportRef.current || 1 : 1
+			const delta = Number.isFinite(event.deltaY) ? event.deltaY * unit : 0
+			if (delta === 0) return
+			clearTimeout(closeTimer.current)
+			setHover(null)
+			setRailScroll((value) => Math.max(0, Math.min(max, value + delta)))
+		}
+		document.addEventListener('wheel', onWheel, { passive: false, capture: true })
+		return () => document.removeEventListener('wheel', onWheel, true)
+	}, [])
+	// 正在拖树/拖滚动条时组件被卸掉，要把 document 上的监听和 click 抑制计时器一起收掉。
+	react.useEffect(() => () => {
+		clearTimeout(suppressTimer.current)
+		if (typeof panStopRef.current === 'function') panStopRef.current()
+	}, [])
 	react.useEffect(() => () => clearTimeout(closeTimer.current), [])
 	react.useEffect(() => hideNativeRail(), [])
 	react.useEffect(() => installStarAnimation(), [])
@@ -216,11 +277,6 @@ export function Rail(props) {
 		document.addEventListener('pointerdown', away, true)
 		return () => document.removeEventListener('pointerdown', away, true)
 	}, [canHover])
-
-	// 左侧会话列表按对话树折叠（sidebar.js）。放在下面那个早退**之前**：
-	// 不在会话界面（设置页 / 全局面板）时左边的列表照样在，照样要折。
-	// shape 用 Rail 手里的（改树形的回显也在里面）；还没开任何会话时它是 undefined，钩子自己拉。
-	useSidebarFold(listState, echo || (outlines && outlines.shape) || undefined, tuned.sidebarFold !== false, (workspaceState && workspaceState.archivedSessionIds) || [])
 
 	// 导轨现在是全局常驻的（shell.overlay），所以必须自己判断"该不该露面"：
 	// 量不到聊天区 = 用户不在会话界面（设置页/全局面板），收起来。
@@ -280,6 +336,53 @@ export function Rail(props) {
 		}, `对话树拉不到数据：${outlines.error}`)
 	}
 
+	// ===== 右侧分支面板要展示的分支（节点 = 非当前会话的节点）=====
+	// 同一会话可能在一棵树上出现多次：只认第一次，保持图序。
+	const branchRecords = branchesList(outlines)
+	const recordOf = new Map(branchRecords.map((record) => [record.id, record]))
+	const branchBySession = new Map()
+	for (const node of graph.nodes) {
+		if (node.session === undefined || node.session === null || node.session.id === current) continue
+		const id = node.session.id
+		if (branchBySession.has(id)) continue
+		const record = recordOf.get(id)
+		const subagent = isSubagentFork(node.session) && record === undefined
+		branchBySession.set(id, {
+			sessionId: id,
+			badge: record !== undefined ? '追问' : subagent ? '子对话' : '分支',
+			record,
+			title: node.session.title,
+			isSubagent: subagent,
+		})
+	}
+	const hasBranches = branchBySession.size > 0
+	const branchOrder = [...branchBySession.values()]
+	// 默认选中：优先 open 的追问，按切点/轮次倒序；其次是别的追问；最后是图序最后一个普通/子代理分支。
+	const openCheckouts = branchRecords
+		.filter((record) => branchBySession.has(record.id) && (record.status === undefined || record.status === 'open'))
+		.sort((a, b) => {
+			const turnOf = (record) => (Number.isInteger(record.anchorTurn) ? record.anchorTurn : Number.isInteger(record.cutTurn) ? record.cutTurn : -1)
+			return turnOf(b) - turnOf(a)
+		})
+	const otherCheckouts = branchRecords.filter((record) => branchBySession.has(record.id) && !openCheckouts.includes(record))
+	const others = branchOrder.filter((item) => !recordOf.has(item.sessionId))
+	let defaultId = null
+	let defaultTurn = null
+	if (openCheckouts.length > 0) {
+		defaultId = openCheckouts[0].id
+		defaultTurn = Number.isInteger(openCheckouts[0].anchorTurn) ? openCheckouts[0].anchorTurn : Number.isInteger(openCheckouts[0].cutTurn) ? openCheckouts[0].cutTurn : null
+	} else if (otherCheckouts.length > 0) {
+		const record = otherCheckouts[otherCheckouts.length - 1]
+		defaultId = record.id
+	} else if (others.length > 0) {
+		defaultId = others[others.length - 1].sessionId
+	}
+	branchInfo.current = {
+		ids: new Set(branchBySession.keys()),
+		defaultId,
+		defaultTurn,
+	}
+
 	// 【未读 → 读过】和上一帧比：上一帧还是 unread、这一帧成了 normal 的点，记下时刻。
 	// 之后 READ_HOLD_MS 内照旧画成未读，再播一段"要变了"，最后颜色化成普通（见 hooks.js）。
 	{
@@ -317,7 +420,7 @@ export function Rail(props) {
 
 	// 这棵树上画出来最宽的那个形状占多少像素 —— 列距按它留（见 railLayout）。
 	// ⚠️ 扫的是**整棵树**，不是这一屏画出来的那几个。只扫可见的话，一颗星星滚进
-	//    省略窗口、又滚出去，导轨就会跟着变宽变窄 —— 和 maxColumn 用整棵树是同一条理由。
+	//    省略窗口、又滚出去，列距就会跟着变，所有节点的横坐标都跟着跳。
 	// ⚠️ 鱼眼的缩放不算进来：它只会把点画小，撑宽列的永远是没被淡化的那个。
 	// ⚠️ 自定义字**不按全宽算**，只按它缩成一个方块时的宽（= 框高）。按全宽算的话，一个节点
 	//    挂个四字标签，整棵树每一列都跟着撑到那么宽（John 说的"像 Excel 改一格宽整列跟着改"），
@@ -332,17 +435,66 @@ export function Rail(props) {
 		}
 		return most
 	}
+	// 树壳宽度只算**这一屏真画出来的节点**占到的列（`view.shown`）：省略窗口之外的分支列
+	// 不占宽度。否则明明只画了 2 列，树壳还按整棵树的 7 列宽，节点贴着右缘、左边几列全空，
+	// 面板/卡片与可见树之间就空出一大块（2026-12-18 用户报"缩略框和对话树之间有空隙"）。
+	// 节点横坐标以右缘为锚（`railRight + railWidth - edge/2 - column*lane`），所以缩树壳
+	// 不改任何节点的横坐标，动的只是树壳左边、面板和卡片；省略窗口随滚动变时树会"变宽/变窄"，
+	// 面板跟着左/右让位 —— 这正是用户要的"对话树变宽的时候再往左挪缩略图"。
+	const shownMaxColumn = [...view.shown].reduce((most, node) => Math.max(most, node.column || 0), 0)
+	// 有分支时给列距一个下限，并把右侧面板的宽度一起算进带子。
+	// 没有分支时保持旧布局：带宽、列距、命中区与原来逐像素一致。
+	const minLane = hasBranches ? MIN_BRANCH_LANE : 0
+	// 本屏可见树自身的宽度：无面板时带子按它 + 左右各一个 gap 收缩。
+	const naturalRail = railLayout(box, scale, view.rows, shownMaxColumn, widestOf, Infinity, minLane).railWidth
+	const paneWanted = hasBranches && bandWant > 0 && !pane.hidden
+	// 面板宽度跟着带子自适应：带子越宽面板越宽。左右各留一个 gap，面板正好居中在
+	// 分隔线与树之间。带子至少要装下 树 + 面板最小宽 + 左右留边 + 树左 gap。
+	// 没有面板（没有分支，或面板被关掉）时对话区要铺满（用户 2026-12-19）：带子缩到
+	// 只够树本身 + 左右留边，而不是继续按 railBand 占着几百像素的空带。
+	const bandEff = paneWanted
+		? bandWidth(Math.max(bandWant, naturalRail + PANE_MIN + 3 * Z.gap), box.width)
+		: bandWidth(Math.min(bandWant, naturalRail + 2 * Z.gap), box.width)
 	// 留了带子就只许在带子里长（John：树不在分隔线右边 = 没意义）；没留才用正文旁边的空当
-	const room = band > 0 ? Math.max(0, band - 2 * Z.gap) : railRoom(box)
-	const { z, available, rowH, treeHeight, railWidth, lane, dotSize, xOf, yOf } = railLayout(box, scale, view.rows, graph.maxColumn, widestOf, room)
+	const room = paneWanted
+		? Math.max(0, bandEff - 3 * Z.gap - PANE_MIN)
+		: bandEff > 0 ? Math.max(0, bandEff - 2 * Z.gap) : railRoom(box)
+	const { z, available, rowH, treeHeight, railWidth, lane, dotSize, xOf, yOf } = railLayout(box, scale, view.rows, shownMaxColumn, widestOf, room, minLane)
+	bandEffRef.current = bandEff
+	// 面板吃掉带子里除树和左右 gap 外的全部宽度（bandEff = railWidth + paneW + 3gap），
+	// 所以带子一拖宽面板就跟着变宽，并且左右留白相等、位置恒居中。
+	const paneW = paneWanted ? Math.max(0, bandEff - railWidth - 3 * Z.gap) : 0
+	const paneShown = paneWanted && bandEff > 0 && paneW >= PANE_EMPTY_MIN
+	// 选中的分支可能暂时不在图上（tail-ask 刚建、或大纲/列表先回来）：回退到账本与会话列表，
+	// 保住标题、状态和「打开会话」；否则面板只能显示一个光秃秃的「分支」。
+	const paneMetaOf = (id) => {
+		if (id === null) return undefined
+		const fromGraph = branchBySession.get(id)
+		if (fromGraph !== undefined) return fromGraph
+		const record = recordOf.get(id)
+		const fromOutline = ((outlines && outlines.sessions) || []).find((item) => item !== null && item !== undefined && item.id === id)
+		const fromList = (listState.byId && listState.byId[id]) || undefined
+		const session = fromOutline !== undefined ? fromOutline : fromList
+		const listed = session !== undefined || (Array.isArray(listState.ids) && listState.ids.includes(id))
+		if (record === undefined && !listed) return undefined
+		const subagent = session !== undefined && isSubagentFork(session)
+		return {
+			sessionId: id,
+			// 当前会话自己也可以被选中（点主树节点先在这里定位轮次），它的徽标不叫「分支」。
+			badge: id === current ? '当前' : record !== undefined ? '追问' : subagent ? '子对话' : '分支',
+			record,
+			title: session && typeof session.title === 'string' ? session.title : undefined,
+			isSubagent: subagent,
+		}
+	}
+	const paneBranch = paneMetaOf(pane.sessionId)
 	// 列距被压过之后（横向放不下，见 railLayout 的 `room`），带框的字**按压完的列距重截**：
 	// 框不许比列距宽，字装不下就少画几个加省略号。不这么做的话相邻两列的字框会叠在一起
 	// （youli42 报的 issue #1）。布局那边（widestOf）仍按全宽算，空间够了列距自然会撑回去。
 	// ⚠️ 这只是**不在这一屏上的字框**的退路；画出来的字框按下面 slotOf 给的那一行的空位截（T2）。
 	const spanAt = (size) => glyphSpanFor(lane, z.laneGap, size)
-	// 命中区宽度。列被宽形状撑开时得跟着撑，否则两列之间会裂出一条点不中的缝。
-	// 反过来列距比 Z.hit 窄时**不收窄** —— 命中区互相重叠是故意的（点太小，靠 nodeAt 取最近的那个）。
-	const hitW = Math.max(z.hit, lane)
+	// 命中区宽度 = 列距：列被宽形状撑开时跟着撑，列距比 Z.hit 窄时也跟着收窄。
+	const hitW = lane
 
 	const parts = []
 
@@ -481,6 +633,13 @@ export function Rail(props) {
 		const y = yOf(rowOfNode(node))
 		const isFocused = isFocusedNode(node, activeTurn)
 		const isHover = hover !== null && hover.node === node
+		// 选中高亮：分支选中时高亮整条分支（旧行为，默认选中的切点轮在分支自己图上可能没有节点）；
+		// 当前会话选中时只高亮被点的那一个节点（主树整条路径都同属当前会话，不能全亮）。
+		const turnMatches = pane.turn === null || pane.turn === undefined
+			? node.entry === undefined
+			: node.entry !== undefined && node.entry.turn === pane.turn
+		const isSelected = !pane.hidden && pane.sessionId !== null && node.session !== undefined && node.session.id === pane.sessionId
+			&& (pane.sessionId !== current || turnMatches)
 		const eye = eyeOf(node)
 		const size = dotSizeOf(kindOf(node), dotSize, eye.scale)
 		// 追问分支的树徽标：问 / 并 / 丢 + 追问摘要（title）；已并回 / 已丢弃整体灰显。
@@ -492,10 +651,20 @@ export function Rail(props) {
 		// ⚠️ 点上**不再**挂 onMouseEnter。换目标一律走容器那一个 mousemove 做 hover intent，
 		//    否则赶路途中压过的每个点都会抢走卡片 —— ＋ 就永远够不着（DESIGN.md §6）。
 		const jump = () => (node.entry === undefined ? api.open(node.session.id) : api.jump(jumpTarget(node, current), node.entry.turn, node.entry.seq))
-		// 能悬停的机器上点一下就跳，和原来一模一样。手指上要两下：第一下把卡片开在
-		// 这个点上（＋ / ☆ / 改名这些只在卡片里，不先开出来就永远够不着），
-		// 第二下戳同一个点才真的跳过去 —— 规矩见 pointer.js 的 tapNext。
+		// 点任意节点都先在右侧面板里定位（面板有分支才存在；当前会话的节点也进面板，
+		// 面板显示当前会话的完整对话并高亮那一轮），再由面板的「跳到这轮/跳到对话」触发左侧 jump。
+		// 没有分支 / 带子为 0 时右侧压根没有面板，保留原来的直接 jump（主节点）与两下点规则。
 		const go = () => {
+			// 拖树看头尾而已，松手后浏览器可能补一个 click —— 这一下不能当成点节点。
+			if (suppressClick.current) {
+				suppressClick.current = false
+				clearTimeout(suppressTimer.current)
+				return undefined
+			}
+			if (hasBranches && bandWant > 0) {
+				paneStore.select(node.session.id, node.entry !== undefined && Number.isInteger(node.entry.turn) ? node.entry.turn : null)
+				return undefined
+			}
 			if (canHover || tapNext(hover === null ? null : hover.node, node) === 'go') return jump()
 			clearTimeout(restTimer.current)
 			clearTimeout(closeTimer.current)
@@ -518,6 +687,7 @@ export function Rail(props) {
 			key: `d${node.key}`,
 			// 多智能体分叉只读 / 追问摘要：悬停文案说清楚分叉种类与状态
 			...(badge === undefined ? {} : { title: badge.title }),
+			...(isSelected ? { 'data-dsh-chat-tree-selected': '1' } : {}),
 			style: Object.assign(
 				{ position: 'absolute', left: `${x - drawn / 2}px`, top: `${y - drawn / 2}px`, cursor: 'pointer' },
 				TAPPABLE,
@@ -529,6 +699,7 @@ export function Rail(props) {
 				{ animation: starAnimation(flash, node.key) !== 'none' ? starAnimation(flash, node.key) : readAnimation(phaseOf(node), shape.poly !== undefined || shape.glyph !== undefined || shape.image !== undefined, shape.spin === true) },
 				// melt 那一段：配色已经是普通的了，但让颜色化过去，别硬切。`transition` 本来就在 dotStyle 里，只是换值，key 集合不变。
 				phaseOf(node) === 'melt' ? { transition: 'border-color .4s ease, background .4s ease, color .4s ease, transform .12s ease, opacity .12s ease' } : {},
+				isSelected ? { boxShadow: '0 0 0 2px var(--dsw-alias-brand-primary)' } : {},
 			),
 			onClick: go,
 		}, dotInside(shape, drawn, skin, (1.5 * drawn) / Z.dot, star === undefined && dashedOf(kindOf(node))), badge === undefined ? null : h('span', {
@@ -570,6 +741,58 @@ export function Rail(props) {
 	// 贴着聊天区右缘。空间不够是靠上面压列距解决的（railRoom），不是靠挪位置。
 	const right = railRight(box, railWidth, window.innerWidth)
 	const height = available
+	// 纵向滚动：行多到超过一屏（treeHeight > height）时能上下拖 / 滚轮看到头尾；
+	// 不到一屏时保持原来的垂直居中。滚动只动树的内容层，详情卡跟着节点一起挪。
+	const scrollMax = Math.max(0, treeHeight - height)
+	const scrollY = Math.max(0, Math.min(scrollMax, railScroll))
+	const treeTop = scrollMax > 0 ? -scrollY : Math.max(0, (height - treeHeight) / 2)
+	railScrollMaxRef.current = scrollMax
+	railViewportRef.current = height
+	// 字框允许借到树左缘外（rowSlots 的 lo）；滚动裁切框也得跟着放宽左边，别把借出来的字裁掉。
+	const viewLo = Math.min(0, railWidth - room)
+	const thumbH = scrollMax > 0 ? Math.max(24, Math.min(height, (height * height) / treeHeight)) : 0
+	const thumbTop = scrollMax > 0 ? (scrollY / scrollMax) * Math.max(0, height - thumbH) : 0
+	// 树的纵向滚动条：贴在树左缘外侧，细轨 + 可拖的滑块；点轨道也能直接跳到那个位置。
+	const scrollbar = scrollMax > 0 ? h('div', {
+		key: 'scrollbar',
+		'data-dsh-chat-tree-scroll': '1',
+		title: '上下拖动查看对话树',
+		style: { position: 'absolute', left: '-7px', top: 0, width: '6px', height: `${height}px`, pointerEvents: 'auto', cursor: 'pointer' },
+		onPointerDown: (event) => {
+			if (event.target !== event.currentTarget) return
+			event.preventDefault()
+			const rect = event.currentTarget.getBoundingClientRect()
+			const travel = Math.max(1, height - thumbH)
+			const want = ((event.clientY - rect.top - thumbH / 2) / travel) * scrollMax
+			setRailScroll(Math.max(0, Math.min(scrollMax, want)))
+		},
+	}, h('div', {
+		key: 'thumb',
+		'data-dsh-chat-tree-thumb': '1',
+		style: { position: 'absolute', left: '1px', top: `${thumbTop}px`, width: '4px', height: `${thumbH}px`, borderRadius: '2px', background: C.line, opacity: 0.9 },
+		onPointerDown: (event) => {
+			if (event.button !== undefined && event.button !== 0) return
+			event.preventDefault()
+			event.stopPropagation()
+			const startY = event.clientY
+			const startScroll = scrollY
+			const travel = Math.max(1, height - thumbH)
+			const move = (ev) => {
+				const dy = ev.clientY - startY
+				setRailScroll(Math.max(0, Math.min(scrollMax, startScroll + (dy / travel) * scrollMax)))
+			}
+			const up = () => {
+				document.removeEventListener('pointermove', move)
+				document.removeEventListener('pointerup', up)
+				document.removeEventListener('pointercancel', up)
+				panStopRef.current = null
+			}
+			document.addEventListener('pointermove', move)
+			document.addEventListener('pointerup', up)
+			document.addEventListener('pointercancel', up)
+			panStopRef.current = up
+		},
+	})) : null
 
 	const shell = h(
 		'div',
@@ -585,37 +808,99 @@ export function Rail(props) {
 		},
 		// 会话跑着时撤回记录读不了（见 src/host/rewind.js），树先按上一次读到的画，
 		// 跑完自动重拉更正（hooks.js 的 rewindRetryDelay）。以前这里挂一个 ⏳ 提示，已去掉。
+		// 树内容层的滚动裁切框：只截纵向溢出；横向放宽到字框允许借出去的最左位置。
 		h(
 			'div',
 			{
-				style: { position: 'absolute', right: 0, top: `${Math.max(0, (height - treeHeight) / 2)}px`, width: `${railWidth}px`, height: `${treeHeight}px`, pointerEvents: 'auto' },
-				// hover intent：整条导轨只有这一个 mousemove 在做命中。
-				//   · 还没开卡片 → 碰到点就立刻开（要跟手）
-				//   · 已经开着  → 每次移动都把计时器清掉；只有**停住** restMs 才换目标
-				// 所以从点走到卡片上的 ＋ 全程不会被抢：只要手还在动，谁都抢不走。
-				onMouseMove: (event) => {
-					// ⚠️ 触摸设备上这个 handler 必须整个歇着。iOS 为了兼容老页面，会在每次
-					//    点击**之前合成一个 mousemove**；它会当场把卡片开在被戳的那个点上，
-					//    紧接着的 click 一看"卡片已经停在我身上"就直接跳走了 ——
-					//    两下点的规矩当场作废，等于什么都没改。
-					if (!canHover) return
-					// 卡片锁住时谁都别想换点，但计时器还是要按住（不然它自己会关）
-					if (locked.current) return hold()
-					const rect = event.currentTarget.getBoundingClientRect()
-					const at = nodeAt(seats, event.clientX - rect.left, event.clientY - rect.top, hitW, rowH)
-					hold()   // 连"换目标"的表一起撤（见上面 hold 的注释）
-					const want = hoverNext(hover === null ? null : hover.node, at)
-					if (want === 'keep') return
-					// ⚠️ x 也要记：详情卡锚在**这个点**上，不是锚在整条导轨的左缘（见 cardAnchor）
-					const seat = () => setHover({ node: at, x: xOf(at.column), y: yOf(rowOfNode(at)) })
-					if (want === 'now') seat()
-					else restTimer.current = setTimeout(seat, Z.restMs)
+				key: 'viewport',
+				'data-dsh-chat-tree-viewport': '1',
+				style: {
+					position: 'absolute', left: `${viewLo}px`, top: 0,
+					width: `${railWidth - viewLo}px`, height: `${height}px`,
+					overflowY: scrollMax > 0 ? 'hidden' : 'visible',
+					overflowX: scrollMax > 0 ? 'hidden' : 'visible',
+					pointerEvents: 'none',
 				},
 			},
-			parts,
-			h(Detail, {
+			h(
+				'div',
+				{
+					key: 'tree',
+					'data-dsh-chat-tree-content': '1',
+					style: { position: 'absolute', right: 0, top: `${treeTop}px`, width: `${railWidth}px`, height: `${treeHeight}px`, pointerEvents: 'auto', cursor: scrollMax > 0 ? 'grab' : undefined },
+					// 超过一屏时按住树内容上下拖（滚轮见上面的 wheel 监听）；详情卡在可视框外，不会被一起截走。
+					onPointerDown: (event) => {
+						if (event.button !== undefined && event.button !== 0) return
+						if (!(scrollMax > 0) || panRef.current !== null) return
+						const target = event.target
+						if (target && typeof target.closest === 'function' && target.closest('[data-dsh-chat-tree-card]') !== null) return
+						const startY = event.clientY
+						const startScroll = scrollY
+						const pan = { startY, startScroll, moved: false }
+						panRef.current = pan
+						const move = (ev) => {
+							const dy = ev.clientY - startY
+							if (!pan.moved && Math.abs(dy) <= 4) return
+							pan.moved = true
+							const max = railScrollMaxRef.current
+							setRailScroll(Math.max(0, Math.min(max, startScroll - dy)))
+						}
+						const stop = () => {
+							document.removeEventListener('pointermove', move)
+							document.removeEventListener('pointerup', up)
+							document.removeEventListener('pointercancel', up)
+							panRef.current = null
+							panStopRef.current = null
+							if (pan.moved) {
+								suppressClick.current = true
+								clearTimeout(suppressTimer.current)
+								suppressTimer.current = setTimeout(() => { suppressClick.current = false }, 250)
+							}
+						}
+						const up = () => stop()
+						document.addEventListener('pointermove', move)
+						document.addEventListener('pointerup', up)
+						document.addEventListener('pointercancel', up)
+						panStopRef.current = stop
+					},
+					// 拖完松手，浏览器还会补一个 click；捕获阶段吞掉它，别点开某个节点。
+					onClickCapture: (event) => {
+						if (!suppressClick.current) return
+						suppressClick.current = false
+						clearTimeout(suppressTimer.current)
+						event.preventDefault()
+						event.stopPropagation()
+					},
+					// hover intent：整条导轨只有这一个 mousemove 在做命中。
+					//   · 还没开卡片 → 碰到点就立刻开（要跟手）
+					//   · 已经开着  → 每次移动都把计时器清掉；只有**停住** restMs 才换目标
+					// 所以从点走到卡片上的 ＋ 全程不会被抢：只要手还在动，谁都抢不走。
+					onMouseMove: (event) => {
+						// ⚠️ 触摸设备上这个 handler 必须整个歇着。iOS 为了兼容老页面，会在每次
+						//    点击**之前合成一个 mousemove**；它会当场把卡片开在被戳的那个点上，
+						//    紧接着的 click 一看"卡片已经停在我身上"就直接跳走了 ——
+						//    两下点的规矩当场作废，等于什么都没改。
+						if (!canHover) return
+						// 卡片锁住时谁都别想换点，但计时器还是要按住（不然它自己会关）
+						if (locked.current) return hold()
+						const rect = event.currentTarget.getBoundingClientRect()
+						const at = nodeAt(seats, event.clientX - rect.left, event.clientY - rect.top, hitW, rowH)
+						hold()   // 连"换目标"的表一起撤（见上面 hold 的注释）
+						const want = hoverNext(hover === null ? null : hover.node, at)
+						if (want === 'keep') return
+						// ⚠️ x 也要记：详情卡的 x 仍沿用节点位置，但卡片锚点由 cardAnchor(railWidth) 固定（树右缘 + CARD_GAP，不随面板移动）
+						const seat = () => setHover({ node: at, x: xOf(at.column), y: yOf(rowOfNode(at)) })
+						if (want === 'now') seat()
+						else restTimer.current = setTimeout(seat, Z.restMs)
+					},
+				},
+				parts,
+			),
+		),
+		scrollbar,
+		h(Detail, {
 				node: hover ? hover.node : null,
-				y: hover ? hover.y : 0,
+				y: hover ? hover.y + treeTop : 0,
 				detachable: hover !== null && hover.node.canDetach === true,
 				targets,
 				// 合并：只要知道是哪两棵树就够了，不用指定接到哪个节点。
@@ -651,7 +936,7 @@ export function Rail(props) {
 					return undefined
 				},
 				// 卡片贴着那个点放，不贴整棵树的左边 —— 岔路一多，主干那列的卡片会被甩出去老远
-				anchor: hover ? cardAnchor(railWidth, hover.x, hitW) : railWidth + 4,
+				anchor: cardAnchor(railWidth),
 				railWidth, labels, hold, release, onLock, onDismiss: dismiss,
 				favorites, favIcons, favColors,
 				// 卡片上那颗 ☆ 用**这个点自己的**颜色，不是全局那个黄 ——
@@ -694,17 +979,37 @@ export function Rail(props) {
 					return api.fork(node.session.id, forkCutSeq(node.entry), claim ? (id) => reshape(claim(id, graph.owner)) : undefined)
 				},
 			}),
-		),
 	)
+	// 右侧分支面板：居中在分隔线与树之间，宽度随带子（railBand）自适应。zIndex 39，压在树和卡片下面。
+	const paneLive = pane.sessionId !== null && statuses && typeof statuses.get === 'function' ? statuses.get(pane.sessionId) : undefined
+	const paneEl = paneShown && pane.sessionId !== null ? h(BranchPane, {
+		key: 'branch-pane',
+		api,
+		sessionId: pane.sessionId,
+		turn: pane.turn,
+		running: paneLive === undefined ? undefined : paneLive.running === true,
+		isCurrent: pane.sessionId === current,
+		meta: paneBranch,
+		title: paneBranch === undefined ? undefined : paneBranch.title,
+		revision: (outlines && outlines.revision) || 0,
+		left: box.right - bandEff + Z.gap,
+		top: top,
+		width: paneW,
+		height: height,
+	}) : null
+
 	// 分隔线：带子的左缘，一条细线，按住左右拖。松手把宽度写进设置（railBand）。
 	// 平时就画一根淡线（不然找不到 —— John 找了半天）；压上去变实，拖的时候变强调色。
+	// ⚠️ 只在子对话面板真的显示时画（或正在拖时）：没有分支/面板关掉/窄到放不下面板时，
+	//    带子还在、树还在，但这条线不画 —— 不妨碍布局，少一条看着像面板边框的线。
 	// ⚠️ zIndex 要压在导轨（40）上面：树宽到带子左缘时，导轨那层 pointerEvents:auto 会把它整个盖住。
 	const handleLine = (color, alpha) => `linear-gradient(to right, transparent 3px, ${color} 3px, ${color} 4px, transparent 4px)`
-	const handle = band <= 0 && bandDrag === null ? null : h('div', {
+	const handle = paneShown || bandDrag !== null ? h('div', {
 		key: 'band-handle',
-		title: `对话树占位 ${Math.round(band)}px，拖动调整`,
+		'data-dsh-chat-tree-handle': '1',
+		title: `对话树占位 ${Math.round(bandEff)}px，拖动调整`,
 		style: Object.assign({
-			position: 'fixed', top: `${box.top}px`, height: `${box.height}px`, left: `${box.right - band - 3}px`, width: '7px',
+			position: 'fixed', top: `${box.top}px`, height: `${box.height}px`, left: `${box.right - bandEff - 3}px`, width: '7px',
 			zIndex: 41, cursor: 'col-resize', pointerEvents: 'auto',
 			background: handleLine(bandDrag !== null ? C.accent : C.line), opacity: bandDrag !== null ? 1 : 0.45,
 			transition: 'opacity .12s ease',
@@ -729,6 +1034,6 @@ export function Rail(props) {
 			document.addEventListener('pointermove', move)
 			document.addEventListener('pointerup', up)
 		},
-	})
-	return typeof document === 'undefined' ? null : portal(h('div', { key: 'dsh-chat-tree-root' }, shell, handle), document.body)
+	}) : null
+	return typeof document === 'undefined' ? null : portal(h('div', { key: 'dsh-chat-tree-root' }, paneEl, shell, handle), document.body)
 }

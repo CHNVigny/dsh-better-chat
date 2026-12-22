@@ -56,11 +56,14 @@ console.log('用例 3：上下限 —— 滑杆的档位表不许超出 schema �
 	check(depth.max === pure.DEPTH.max, `visibleDepth：host max ${depth.max}，浏览器 DEPTH.max ${pure.DEPTH.max}`)
 	check(radius.max === pure.RADIUS.max, `visibleRadius：host max ${radius.max}，浏览器 RADIUS.max ${pure.RADIUS.max}`)
 	check(scale.min === pure.SCALE.min && scale.max === pure.SCALE.max, `nodeScale：host ${scale.min}..${scale.max}，浏览器 ${pure.SCALE.min}..${pure.SCALE.max}`)
+	const rail = SETTINGS_SCHEMA.dict.railBand.meta
+	check(rail.max === pure.BAND.max, `railBand：host max ${rail.max}，浏览器 BAND.max ${pure.BAND.max}`)
 	// 档位表里每一格 host 都得认：0（不省略）靠 natural() 的下限 0 放行
 	const bad = (steps, meta) => steps.filter((step) => step < (meta.min === undefined ? 0 : meta.min) || step > meta.max)
 	check(bad(pure.LAYERS, depth).length === 0, `LAYERS 里 host 不认的档位：${bad(pure.LAYERS, depth).join(',')}`)
 	check(bad(pure.STEPS, radius).length === 0, `STEPS 里 host 不认的档位：${bad(pure.STEPS, radius).join(',')}`)
 	check(bad(pure.SCALES, scale).length === 0, `SCALES 里 host 不认的档位：${bad(pure.SCALES, scale).join(',')}`)
+	check(bad(pure.BANDS, rail).length === 0, `BANDS 里 host 不认的档位：${bad(pure.BANDS, rail).join(',')}`)
 	// 默认档必须在档位表里，否则滑杆第一帧就跳到第 0 格
 	check(pure.LAYERS.includes(pure.DEPTH.fallback), `DEPTH.fallback=${pure.DEPTH.fallback} 不在 LAYERS 里`)
 	check(pure.STEPS.includes(pure.RADIUS.fallback), `RADIUS.fallback=${pure.RADIUS.fallback} 不在 STEPS 里`)
@@ -88,7 +91,7 @@ console.log('用例 5：路由 —— index.js 开的路径和浏览器半调的
 	check(hostRoutes.size >= 4, `index.js 里只扫到 ${hostRoutes.size} 条 route() —— 正则没对上写法？`)
 	check(onlyHost.length === 0, `host 开了但浏览器没人调：${onlyHost.join(', ')}`)
 	check(onlyClient.length === 0, `浏览器在调但 host 没开：${onlyClient.join(', ')} —— index.js 里加一条 route(ctx, …)`)
-	const expected = ['/branch/discard', '/branch/merge', '/branch/reopen', '/checkout', '/checkout/resend', '/icon', '/labels', '/outlines', '/shape']
+	const expected = ['/branch/discard', '/branch/merge', '/branch/reopen', '/checkout', '/checkout/resend', '/conversation', '/icon', '/labels', '/outlines', '/quote-ask', '/shape']
 	check(JSON.stringify([...hostRoutes].sort()) === JSON.stringify(expected), `route() 路径清单变了：${[...hostRoutes].sort().join(' ')}（应含 checkout 四条分支写接口 + 五条旧路由）`)
 	console.log(`  ${[...hostRoutes].sort().join(' ')}`)
 }
@@ -102,8 +105,16 @@ console.log('用例 5b：/outlines 的增量字段（branches / merges / revisio
 	check(meta.revision === 3, `revision 要透出账本当前值，实际 ${meta.revision}`)
 	check(Array.isArray(meta.branches) && meta.branches.length === 1 && meta.branches[0].id === 'b1' && meta.branches[0].parent === 'p', `branches 要是带 id 的数组：${JSON.stringify(meta.branches)}`)
 	check(Array.isArray(meta.merges) && meta.merges.length === 1 && meta.merges[0].id === 'm1', `merges 只带 pending（consumedAt 为空）且带 id：${JSON.stringify(meta.merges)}`)
+	check(Array.isArray(meta.branchIds) && meta.branchIds.length === 1 && meta.branchIds[0] === 'b1', `branchIds 要带账本里全部分支 id：${JSON.stringify(meta.branchIds)}`)
+	// 别的 cwd 的分支不进 branches（树用），但要进 branchIds（左栏跨工作区隐藏用）
+	const cross = __test.outlinesMeta(
+		{ read: () => ({ revision: 4, branches: { b1: { parent: 'p' }, far: { parent: 'other-workspace-parent' } }, merges: {} }) },
+		[{ id: 'p' }, { id: 'b1' }],
+	)
+	check(cross.branches.length === 1 && cross.branches[0].id === 'b1', `branches 仍只含本 cwd：${JSON.stringify(cross.branches)}`)
+	check(cross.branchIds.length === 2 && cross.branchIds.includes('far') && cross.branchIds.includes('b1'), `branchIds 含其他工作区的分支：${JSON.stringify(cross.branchIds)}`)
 	const empty = __test.outlinesMeta(undefined, [])
-	check(empty.revision === 0 && Array.isArray(empty.branches) && empty.branches.length === 0 && Array.isArray(empty.merges) && empty.merges.length === 0, `没有账本时增量字段也要是空壳：${JSON.stringify(empty)}`)
+	check(empty.revision === 0 && Array.isArray(empty.branchIds) && empty.branchIds.length === 0 && Array.isArray(empty.branches) && empty.branches.length === 0 && Array.isArray(empty.merges) && empty.merges.length === 0, `没有账本时增量字段也要是空壳：${JSON.stringify(empty)}`)
 	// 错误体里的字符串就是错误码（设计稿 §4.4）：`<域>/<原因>`，域只有 checkout / merge
 	const routeSource = read('src/host/checkout-routes.js')
 	const codes = new Set()

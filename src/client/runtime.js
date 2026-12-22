@@ -19,3 +19,17 @@ export const reactDom = loaded ? require('react-dom') : undefined
 export const h = loaded ? react.createElement : undefined
 
 export const portal = loaded ? reactDom.createPortal : undefined
+
+/**
+ * 宿主前端共享的 Markdown 基础件（与主聊天同一个实现）。拿不到时退回纯文本：
+ * 缩略面板是旁观者，不能因为宿主没暴露这个模块就整块白屏。
+ */
+export const primitives = loaded
+	? (() => {
+		try {
+			return require('@deepseek-ai/dsh-client-ui-primitives')
+		} catch (error) {
+			return undefined
+		}
+	})()
+	: undefined

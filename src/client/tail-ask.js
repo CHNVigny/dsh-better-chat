@@ -10,8 +10,9 @@ import { C } from './const.js'
 import { TAPPABLE } from './pointer.js'
 import { branchesList } from './checkout-store.js'
 import { useCheckout } from './hooks.js'
+import { paneStore } from './pane-store.js'
 import { isSubagentFork } from './fork-kind.js'
-import { PendingRow, ownerTurnNumber, pendingRowsFor, turnOfOwner } from './pending-row.js'
+import { PendingRow, QUESTION_PREVIEW, ownerTurnNumber, pendingRowsFor, turnOfOwner } from './pending-row.js'
 
 /**
  * 错误码 → 给用户看的一句话。
@@ -22,7 +23,7 @@ export function askErrorText(error) {
 	const code = String((error && error.message) || error || '')
 	const map = {
 		'checkout/parent-busy': '父会话正在跑，等它答完再追问',
-		'checkout/parent-is-branch': '追问分支里不能再开追问',
+		'checkout/parent-is-branch': '继承来的轮次不能再开追问，去原对话里问',
 		'checkout/parent-is-subagent': '多智能体分叉不能追问',
 		'checkout/turn-not-complete': '这一轮还没正常答完，不能从这儿追问',
 		'checkout/turn-rewound': '这一轮已被撤回，不能从这儿追问',
@@ -35,6 +36,139 @@ export function askErrorText(error) {
 	}
 	if (map[code] !== undefined) return map[code]
 	return code !== '' ? `追问失败：${code}` : '追问失败'
+}
+
+/**
+ * 某个父会话某一轮下已经并回的子对话（分支记录里 `nodes[turn] === 'merged'` 的轮次）。
+ * 用于把子对话插回主对话的分叉点下面（只读 `/outlines` 里的分支账本）。
+ * @param branches - `branchesList(outlines)`
+ * @param sessionId - 当前会话 id
+ * @param turn - 当前轮次
+ * @returns `[{branch, turns:[...]}]`
+ */
+export function mergedTailItems(branches, sessionId, turn) {
+	if (!Array.isArray(branches) || typeof sessionId !== 'string' || !Number.isSafeInteger(turn)) return []
+	const items = []
+	for (const branch of branches) {
+		if (branch === null || typeof branch !== 'object') continue
+		if (branch.parent !== sessionId || branch.cutTurn !== turn) continue
+		const nodes = branch.nodes
+		if (nodes === null || typeof nodes !== 'object') continue
+		const turns = Object.keys(nodes)
+			.filter((key) => nodes[key] === 'merged' && /^[1-9]\d*$/.test(key))
+			.map((key) => Number(key))
+			.sort((left, right) => left - right)
+		if (turns.length === 0) continue
+		items.push({ branch, turns })
+	}
+	return items
+}
+
+/** 分支摘要（header 里用）。 */
+function branchPreview(branch) {
+	const raw = branch && typeof branch.question === 'string' ? branch.question.replace(/\s+/g, ' ').trim() : ''
+	if (raw === '') return '追问'
+	return raw.length > QUESTION_PREVIEW ? `${raw.slice(0, QUESTION_PREVIEW)}…` : raw
+}
+
+/**
+ * 并回子对话的内联块：把选中的子会话轮次按原文插到父会话的岔路点下面。
+ * 子会话正文按需读 `/conversation`（只读、不写日志）；拉不到时只显示错误，不影响其它内容。
+ * @param props - `{api, items}`，items 来自 `mergedTailItems`
+ */
+export function MergedTail(props) {
+	const api = props.api || {}
+	const items = Array.isArray(props.items) ? props.items : []
+	const [fetchedTurns, setFetchedTurns] = react.useState({})
+	const signature = items.map((item) => `${item.branch.id}#${item.turns.join(',')}`).join('|')
+
+	react.useEffect(() => {
+		let alive = true
+		for (const item of items) {
+			const id = item.branch.id
+			if (typeof api.conversation !== 'function') {
+				setFetchedTurns((previous) => Object.assign({}, previous, { [id]: { error: '会话内容接口不可用' } }))
+				continue
+			}
+			Promise.resolve()
+				.then(() => api.conversation(id))
+				.then((result) => {
+					if (!alive) return
+					setFetchedTurns((previous) => Object.assign({}, previous, {
+						[id]: { turns: Array.isArray(result && result.turns) ? result.turns : [] },
+					}))
+				})
+				.catch((error) => {
+					if (!alive) return
+					setFetchedTurns((previous) => Object.assign({}, previous, {
+						[id]: { error: String((error && error.message) || error || '读取失败') },
+					}))
+				})
+		}
+		return () => { alive = false }
+	}, [signature])
+
+	if (items.length === 0) return null
+	return h('div', {
+		'data-dsh-chat-tree-merged-tail': '1',
+		style: { display: 'flex', flexDirection: 'column', gap: '6px', width: '100%', marginTop: '4px' },
+	}, items.map((item) => {
+		const id = item.branch.id
+		const record = fetchedTurns[id]
+		const turns = record && Array.isArray(record.turns) ? record.turns : []
+		const body = []
+		if (record === undefined) {
+			body.push(h('div', { key: 'loading', style: { fontSize: '11.5px', color: C.muted } }, '正在读取已并回的对话…'))
+		} else if (typeof record.error === 'string') {
+			body.push(h('div', { key: 'error', style: { fontSize: '11.5px', color: C.muted } }, `已并回的子对话读不出来：${record.error}`))
+		} else {
+			for (const turn of item.turns) {
+				const data = turns.find((entry) => entry !== null && typeof entry === 'object' && entry.turn === turn)
+				if (data === undefined) continue
+				const prompt = typeof data.prompt === 'string' ? data.prompt : ''
+				const answer = typeof data.answer === 'string' ? data.answer : ''
+				body.push(h('div', {
+					key: `turn-${turn}`,
+					'data-dsh-chat-tree-merged-turn': String(turn),
+					style: {
+						border: `1px solid ${C.line}`, borderRadius: '6px', padding: '5px 8px',
+						background: C.card, display: 'flex', flexDirection: 'column', gap: '3px',
+					},
+				}, [
+					h('div', {
+						key: 'label',
+						style: { fontSize: '11.5px', fontWeight: 600, color: C.accent },
+					}, `第 ${turn} 轮`),
+					prompt === '' ? null : h('div', {
+						key: 'q',
+						style: { fontSize: '12.5px', lineHeight: 1.6, color: C.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+					}, `问：${prompt}`),
+					h('div', {
+						key: 'a',
+						style: { fontSize: '12.5px', lineHeight: 1.6, color: C.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+					}, `答：${answer === '' ? '（无回答）' : answer}`),
+				]))
+			}
+			if (body.length === 0) {
+				body.push(h('div', { key: 'empty', style: { fontSize: '11.5px', color: C.muted } }, '已并回的轮次在子对话里找不到了'))
+			}
+		}
+		return h('div', {
+			key: `merged-${id}`,
+			'data-dsh-chat-tree-merged': '1',
+			'data-dsh-chat-tree-merged-branch': id,
+			style: {
+				borderLeft: `3px solid ${C.accent}`, padding: '2px 0 2px 9px',
+				display: 'flex', flexDirection: 'column', gap: '4px',
+			},
+		}, [
+			h('div', {
+				key: 'head',
+				style: { fontSize: '11px', color: C.muted },
+			}, `已并回 · 来自追问「${branchPreview(item.branch)}」· ${item.turns.length} 轮`),
+			...body,
+		])
+	}))
 }
 
 /** 生成一次请求的幂等 id。 */
@@ -79,8 +213,7 @@ export function AskTail(props) {
 	const sessions = (outlines && outlines.sessions) || []
 	const session = sessions.find((item) => item && item.id === sessionId)
 	const branchList = branchesList(outlines)
-	const isBranch = (session !== undefined && session.checkout !== undefined) || branchList.some((branch) => branch.id === sessionId)
-	const hidden = !outlines || session === undefined || isBranch || isSubagentFork(session)
+	const hidden = !outlines || session === undefined || isSubagentFork(session)
 	const pending = hidden ? [] : pendingRowsFor(outlines, sessionId, props)
 	// 宿主 turnTail 槽位的 owner.seq 是收尾助手消息 seq；真实 owner.turn 是
 	// TurnLocation 对象而不是数字。按设计稿用 owner.seq 找轮次，必要时才读 owner.turn?.turn。
@@ -89,7 +222,8 @@ export function AskTail(props) {
 	const knownTurn = hidden || turn === undefined
 		? undefined
 		: (Array.isArray(session.turns) ? session.turns : []).find((entry) => entry !== null && typeof entry === 'object' && entry.turn === turn)
-	const canAsk = knownTurn !== undefined && knownTurn.done === true
+	const canAsk = knownTurn !== undefined && knownTurn.done === true && knownTurn.inherited !== true
+	const merged = hidden || turn === undefined ? [] : mergedTailItems(branchList, sessionId, turn)
 	const related = !canAsk
 		? []
 		: branchList.filter((branch) => branch.parent === sessionId && branch.cutTurn === turn)
@@ -104,7 +238,7 @@ export function AskTail(props) {
 		setListOpen(false)
 	}, [props.seq, sessionId])
 
-	if (hidden && pending.length === 0) return null
+	if (hidden && pending.length === 0 && merged.length === 0) return null
 
 	const promptFailed = (result) =>
 		result?.warning === 'checkout/prompt-failed' || result?.branch?.questionSent === false
@@ -130,9 +264,11 @@ export function AskTail(props) {
 				// 分支已经建好了，只是追问没发出去：留着输入和同一个 requestId，
 				// 给一个「重发」按钮，别再走一次 checkout（那只会幂等命中旧分支）
 				setFailedBranchId(typeof result?.branch?.id === 'string' ? result.branch.id : null)
+				if (typeof result?.branch?.id === 'string') paneStore.select(result.branch.id, null)
 				setError('分支已建，追问未发出')
 				return
 			}
+			if (typeof result?.branch?.id === 'string') paneStore.select(result.branch.id, null)
 			setDraft('')
 			setOpen(false)
 			setRequestId(null)
@@ -161,6 +297,7 @@ export function AskTail(props) {
 				setError('分支已建，追问未发出')
 				return
 			}
+			paneStore.select(failedBranchId, null)
 			setDraft('')
 			setOpen(false)
 			setRequestId(null)
@@ -213,8 +350,7 @@ export function AskTail(props) {
 						onClick: (event) => {
 							event.stopPropagation()
 							if (related.length === 1) {
-								const api = props.api || {}
-								if (typeof api.open === 'function') api.open(related[0].id)
+								paneStore.select(related[0].id, null)
 								return
 							}
 							setListOpen(!listOpen)
@@ -322,13 +458,13 @@ export function AskTail(props) {
 					}, TAPPABLE),
 					onClick: (event) => {
 						event.stopPropagation()
-						const api = props.api || {}
-						if (typeof api.open === 'function') api.open(branch.id)
+						paneStore.select(branch.id, null)
 					},
 				}, `「${typeof branch.question === 'string' ? branch.question.slice(0, 20) : '追问'}」· ${branchState(outlines, branch)}`))),
 		])
 
 	const body = []
+	if (merged.length > 0) body.push(h(MergedTail, { key: 'merged', api: props.api, items: merged }))
 	if (pending.length > 0) body.push(h(PendingRow, { key: 'pending', outlines, merges: pending }))
 	if (askPart !== null) body.push(askPart)
 	if (body.length === 0) return null

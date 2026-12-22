@@ -39,6 +39,89 @@ export function isHumanPrompt(data) {
 	return !!(data && data.source && data.source.kind === 'user')
 }
 
+/** 一段消息的全部纯文本：多个 text 块用空行连接，其余类型（tool/thinking…）一律不进。 */
+export function allText(data) {
+	const content = data && (data.content ?? (data.message && data.message.content))
+	if (typeof content === 'string') return content.trim()
+	if (!Array.isArray(content)) return ''
+	return content
+		.filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+		.map((part) => part.text)
+		.join('\n\n')
+		.trim()
+}
+
+/** 完整对话内容的截断上限（字符）。 */
+export const CONVERSATION_MAX_CHARS = 100000
+
+function clampConversation(text) {
+	return text.length > CONVERSATION_MAX_CHARS ? `${text.slice(0, CONVERSATION_MAX_CHARS)}\n…（内容过长，已截断）` : text
+}
+
+/** 读一个会话的全部事件（只读句柄，照 outlineOf 的开合方式）。 */
+export async function readSessionEvents(ctx, id) {
+	const handle = await ctx.sessionPersistence.open(id, 'read')
+	try {
+		const result = await handle.read()
+		return Array.isArray(result?.events) ? result.events : []
+	} finally {
+		try {
+			await handle?.close?.()
+		} catch {
+			// 关闭只读句柄失败不该盖掉真正的读错误
+		}
+	}
+}
+
+/**
+ * 把事件折成右侧面板要看的完整对话：每轮「提问原文 + 最终回答」。
+ * 骨架、撤回与继承判定都复用 foldOutline，不另立一套规则。
+ * @param events - 该会话的全部事件
+ * @returns `{turns, title}`；只有自有且未撤回的轮次，空轮不返回
+ */
+export function foldConversation(events) {
+	const outline = foldOutline(events)
+	// 按 turn/start 的顺序（事件 seq）聚合，而不是按轮号建 Map：
+	// 轮号在日志里不保证唯一（例如重放 / 合并时），按轮号会串内容。
+	const slots = new Map()
+	let current
+	for (const event of events) {
+		const data = event.data || {}
+		if (event.type === 'turn/start') {
+			current = { prompts: [], answer: '' }
+			slots.set(event.seq, current)
+		} else if (event.type === 'user/message') {
+			if (current === undefined || !isHumanPrompt(data)) continue
+			const text = allText(data)
+			if (text !== '') current.prompts.push(text)
+		} else if (event.type === 'assistant/message') {
+			if (current === undefined) continue
+			const text = allText(data)
+			if (text !== '') current.answer = text
+		}
+	}
+	const turns = []
+	for (const entry of outline.turns) {
+		if (entry.inherited === true || entry.rewound === true) continue
+		const slot = slots.get(entry.seq)
+		const prompts = (slot?.prompts ?? []).map(clampConversation)
+		const prompt = prompts[0] ?? ''
+		const answer = slot?.answer ?? ''
+		if (prompts.length === 0 && answer === '') continue
+		turns.push({
+			turn: entry.turn,
+			seq: entry.seq,
+			time: entry.time ?? null,
+			prompt,
+			prompts,
+			answer: clampConversation(answer),
+			done: entry.done === true,
+			compact: entry.compact === true,
+		})
+	}
+	return { turns, title: outline.title ?? null }
+}
+
 /**
  * 折宿主的 surface，得到被 replace 遮掉的 seq 集合。
  *

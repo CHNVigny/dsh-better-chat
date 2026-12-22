@@ -13,7 +13,7 @@
  */
 
 import { check, report } from './test-kit.mjs'
-import { inject } from '../index.js'
+import { conversationOf, inject } from '../index.js'
 import { HttpError, MAX_BODY_BYTES, raw, rejectionOf, route } from '../src/host/http.js'
 
 /**
@@ -220,6 +220,61 @@ console.log('用例 8：只收 JSON，且 body 有上限')
 	const huge = await call(demo, 'POST', '/plugins/dsh-chat-tree/demo', 'x'.repeat(MAX_BODY_BYTES + 1))
 	check(huge.status === 413, `超长 body 应该 413，实际 ${huge.status}`)
 	console.log(`  非 JSON → 415；无 content-type 放行；超 ${MAX_BODY_BYTES} 字节 → 413`)
+}
+
+console.log('用例 9：/conversation —— 200 完整对话、400 无效 id、404 读不到')
+{
+	const { ctx: convCtx, handlers: convHandlers } = fakeCtx()
+	let closed = 0
+	const events = [
+		{ type: 'turn/start', seq: 1, time: new Date(0).toISOString(), data: { turn: 1 } },
+		{ type: 'user/message', seq: 2, time: new Date(0).toISOString(), data: { turn: 1, content: [{ type: 'text', text: '完整提问' }], source: { kind: 'user' } } },
+		{ type: 'assistant/message', seq: 3, time: new Date(0).toISOString(), data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完整回答' }] } } },
+		{ type: 'turn/end', seq: 4, time: new Date(0).toISOString(), data: { turn: 1, reason: { kind: 'completed' } } },
+		{ type: 'session/title', seq: 5, time: new Date(0).toISOString(), data: { title: '会话标题' } },
+	]
+	convCtx.sessionPersistence = {
+		open: async (id) => {
+			if (id !== 'ok') throw new Error('no such session')
+			return { read: async () => ({ events }), close: async () => { closed += 1 } }
+		},
+	}
+	route(convCtx, '/conversation', { GET: ({ query }) => conversationOf(convCtx, query.get('id')) })
+	const handler = convHandlers.get('/plugins/dsh-chat-tree/conversation')
+	check(handler !== undefined, '/conversation 路由该注册上')
+
+	const ok = await call(handler, 'GET', '/plugins/dsh-chat-tree/conversation?id=ok')
+	check(ok.status === 200, `200 的 id 该成功，实际 ${ok.status} ${JSON.stringify(ok.json)}`)
+	check(ok.json.id === 'ok' && ok.json.title === '会话标题' && Array.isArray(ok.json.turns), `响应形状应为 {id,title,turns}，实际 ${JSON.stringify(ok.json)}`)
+	check(ok.json.turns.length === 1 && ok.json.turns[0].prompt === '完整提问' && ok.json.turns[0].answer === '完整回答', 'turns 该带完整 prompt/answer 原文')
+	check(closed === 1, '读完该关闭会话句柄')
+	check(ok.json.running === undefined, `ctx.agents 不可用（unknown）时响应不该带 running，实际 ${JSON.stringify(ok.json)}`)
+	convCtx.agents = { get: () => ({ status: 'running' }) }
+	const live = await call(handler, 'GET', '/plugins/dsh-chat-tree/conversation?id=ok')
+	check(live.json.running === true, `/conversation 应带宿主实时 running=true，实际 ${JSON.stringify(live.json)}`)
+	convCtx.agents = { get: () => ({ status: 'idle' }) }
+	const idle = await call(handler, 'GET', '/plugins/dsh-chat-tree/conversation?id=ok')
+	check(idle.json.running === false, `/conversation 应带宿主实时 running=false，实际 ${JSON.stringify(idle.json)}`)
+	delete convCtx.agents
+
+	const missing = await call(handler, 'GET', '/plugins/dsh-chat-tree/conversation')
+	check(missing.status === 400 && missing.json.error === 'id 参数无效', `缺 id 应 400 id 参数无效，实际 ${missing.status} ${JSON.stringify(missing.json)}`)
+	const blank = await call(handler, 'GET', '/plugins/dsh-chat-tree/conversation?id=%20%20')
+	check(blank.status === 400 && blank.json.error === 'id 参数无效', `全空白 id 应 400，实际 ${blank.status} ${JSON.stringify(blank.json)}`)
+	const tooLong = await call(handler, 'GET', `/plugins/dsh-chat-tree/conversation?id=${'x'.repeat(129)}`)
+	check(tooLong.status === 400 && tooLong.json.error === 'id 参数无效', `超长 id 应 400，实际 ${tooLong.status} ${JSON.stringify(tooLong.json)}`)
+
+	const notFound = await call(handler, 'GET', '/plugins/dsh-chat-tree/conversation?id=nope')
+	check(notFound.status === 404 && notFound.json.error === '读不到这个会话', `读失败应 404 读不到这个会话，实际 ${notFound.status} ${JSON.stringify(notFound.json)}`)
+	check(String(notFound.headers['content-type']).includes('application/json'), '404 也应是 JSON {error}')
+
+	// 围栏对 /conversation 一样生效（不经过 route 外壳就不可能有这个断言）
+	fence.verdict = 403
+	convCtx.connection = { requestRejection: () => fence.verdict }
+	const fenced = await call(handler, 'GET', '/plugins/dsh-chat-tree/conversation?id=ok')
+	check(fenced.status === 403, `/conversation 也必须过信任围栏，实际 ${fenced.status}`)
+	fence.verdict = undefined
+	console.log('  /conversation：200 完整 turns；缺/空白/超长 id → 400；读失败 → 404；围栏生效')
 }
 
 report()

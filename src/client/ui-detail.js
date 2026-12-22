@@ -691,7 +691,7 @@ export function BranchMergePanel(props) {
 
 export function Detail(props) {
 	const { node, y, railWidth, labels, hold, release } = props
-	// 卡片锚在那个点上（cardAnchor 算好了送过来），不是锚在整条导轨的左缘。
+	// 卡片锚点由 cardAnchor(railWidth) 固定给出（树右缘 + CARD_GAP，不随面板移动），不再锚在节点圆点上。
 	// 没人悬停时退回老位置，免得淡出那一下横向滑一段。
 	const anchor = Number.isFinite(props.anchor) ? props.anchor : railWidth + 4
 	const [expanded, setExpanded] = react.useState(false)

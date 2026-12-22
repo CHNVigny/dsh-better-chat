@@ -82,7 +82,7 @@ function codeLines(source) {
  * 就是把"算"和"画"揉到一起了 —— 纯函数一碰 react 就没法离线测。
  * 新建一个画界面的模块要在这里登记（并想清楚它的逻辑是不是该先拆出一个纯函数文件）。
  */
-const UI_PARTS = new Set(['runtime.js', 'pointer.js', 'theme.js', 'hooks.js', 'sidebar.js', 'shapes.js', 'ui-detail.js', 'ui-settings.js', 'tail-ask.js', 'pending-row.js', 'rail.js', 'apply.js'])
+const UI_PARTS = new Set(['runtime.js', 'pointer.js', 'theme.js', 'hooks.js','bs-branches.js', 'sidebar.js', 'shapes.js', 'ui-detail.js', 'ui-settings.js', 'tail-ask.js', 'pending-row.js', 'pane.js', 'rich.js', 'rail.js', 'apply.js'])
 
 const RULES = [
 	{

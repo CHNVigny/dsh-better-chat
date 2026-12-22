@@ -30,7 +30,7 @@
 import { check, loadClientPure, report } from './test-kit.mjs'
 
 const pure = await loadClientPure()
-const { Z, railLayout, railRight, railRoom, drawnWidth, shapeBox, contentRightOf, isCovered, trimRuns, segments, MIN_RUN, SHAPES, STAR, cardAnchor, CARD_GAP } = pure
+const { Z, railLayout, railRight, railRoom, drawnWidth, shapeBox, contentRightOf, isCovered, trimRuns, segments, MIN_RUN, SHAPES, STAR, cardAnchor, CARD_GAP, MIN_BRANCH_LANE, PANE_MIN, PANE_EMPTY_MIN } = pure
 
 /** 一个够高够宽的聊天区，免得 rowH 被压到下限、dotSize 跟着缩。 */
 const BOX = { top: 0, height: 600, right: 1600 }
@@ -184,8 +184,14 @@ const BOX = { top: 0, height: 600, right: 1600 }
 
 	// 自己人不算遮挡：导轨压在探针上时不能把自己判成被盖住，否则会来回闪
 	const mine = make('导轨')
-	mine.closest = (sel) => (sel === `[${pure.RAIL_MARK}]` ? mine : null)
+	mine.closest = (sel) => (sel.includes(`[${pure.RAIL_MARK}]`) ? mine : null)
 	check(isCovered(chat, () => mine) === false, '压在探针上的是导轨自己 → 不算遮挡')
+	// ⚠️ 回归：带子拖宽后分支面板会盖住 0.35/0.65 两个探针；它也是自家浮层，不能判成被盖住，
+	//    否则 useChatBox 会在"盖住→卸载→没盖住→装回"之间来回闪（2026-12-19「超过 50% 就开始闪」）。
+	const paneHit = { contains: () => false }
+	paneHit.closest = (sel) => (sel.includes('[data-dsh-chat-tree-pane]') ? paneHit : null)
+	const wideChat = { getBoundingClientRect: () => ({ left: 280, top: 76, right: 1438, bottom: 1000, width: 1158, height: 924 }), contains: () => false }
+	check(isCovered(wideChat, () => paneHit) === false, '四个探针全被自家分支面板盖住 → 不算遮挡（否则宽面板会闪）')
 
 	// 尺寸塌成 0（容器 hidden）也当作看不见
 	const flat = make('塌了')
@@ -265,41 +271,31 @@ const BOX = { top: 0, height: 600, right: 1600 }
 	console.log(`  三条嵌套横段 → 去重成 ${kept.length} 条，覆盖范围不变、无缝、靠父节点那截归蓝线`)
 }
 
-// ===== 第7步：用例 6 —— 详情卡贴着那个点放 =====
+// ===== 第7步：用例 6 —— 详情卡固定锚在树盒左侧，不再按列漂移 =====
 {
-	console.log('用例 6：详情卡锚在那个点上，不锚在整条导轨的左缘')
+	console.log('用例 6：详情卡固定锚在树盒左侧 8px，不盖任何树节点')
 
 	// 一棵有岔路的树：五个孩子 → maxColumn = 4
 	const star = (size) => drawnWidth(STAR, size)
 	const L = railLayout(BOX, 100, 12, 4, star, undefined)
-	const hitW = Math.max(L.z.hit, L.lane)
-	const right = (column) => cardAnchor(L.railWidth, L.xOf(column), hitW)
-	const old = L.railWidth + 4   // 老写法：不管点在第几列，一律甩到整棵树左边
+	const right = cardAnchor(L.railWidth)
 
-	// 1) 主干那列（第 0 列，最常悬停）必须**明显**比老写法近
-	check(right(0) < old - L.lane * 3,
-		`第 0 列该至少近三个列距，实际 right=${right(0).toFixed(1)}，老写法 ${old.toFixed(1)}`)
+	// 1) 新签名只吃 railWidth，结果恒为 railWidth + CARD_GAP
+	check(cardAnchor(L.railWidth) === L.railWidth + CARD_GAP, `cardAnchor(railWidth) 应为 railWidth+${CARD_GAP}，实际 ${cardAnchor(L.railWidth)}`)
+	check(CARD_GAP === 8, `CARD_GAP 应为 8，实际 ${CARD_GAP}`)
+	check(right === L.railWidth + 8, '卡片右缘在树盒左侧 8px 处（伸进带子面板区）')
 
-	// 2) 但最左那列不许被推得更远 —— 这一改只拉近，不推远
-	check(right(4) <= old + L.z.hit,
-		`最左列不该被推远，实际 right=${right(4).toFixed(1)}，老写法 ${old.toFixed(1)}`)
-
-	// 3) 列号每大一，卡片正好往左挪一个列距
-	for (let column = 1; column <= 4; column += 1) {
-		const step = right(column) - right(column - 1)
-		check(Math.abs(step - L.lane) < 1e-9,
-			`第 ${column} 列该正好差一个列距 ${L.lane.toFixed(2)}，实际 ${step.toFixed(2)}`)
-	}
-
-	// 4) 卡片不许压到那个点**自己**的命中区上。压上了就是"浮层盖住自己的触发器"，
-	//    鼠标还没走出去就先被自己的命中区吃掉。
+	// 2) 不再随列号漂移：新签名没有列参数，所有列共用同一个 right
+	const hitW = L.lane
 	for (let column = 0; column <= 4; column += 1) {
-		const gap = right(column) - (L.railWidth - L.xOf(column) + hitW / 2)
-		check(Math.abs(gap - CARD_GAP) < 1e-9,
-			`第 ${column} 列该离命中区外缘正好 ${CARD_GAP}px，实际 ${gap.toFixed(2)}`)
+		// 卡片右缘（树盒局部坐标）= railWidth - right = -CARD_GAP，在树盒左侧外面
+		check(L.railWidth - right === -CARD_GAP, `第 ${column} 列卡片右缘该在树盒左缘外 ${CARD_GAP}px`)
+		// 因此它在所有列节点命中区的左边，不会盖住任何节点
+		const hitLeft = L.xOf(column) - hitW / 2
+		check(L.railWidth - right < hitLeft, `第 ${column} 列卡片不该盖到节点命中区（${L.railWidth - right} vs ${hitLeft}）`)
 	}
 
-	console.log(`  五个岔路（maxColumn=4）：第 0 列 right=${right(0).toFixed(1)}，老写法 ${old.toFixed(1)} → 近了 ${(old - right(0)).toFixed(1)}px；最左列 ${right(4).toFixed(1)}`)
+	console.log(`  卡片固定 right=${right.toFixed(1)}（树盒宽 ${L.railWidth.toFixed(1)}）；5 列节点全在树盒内，卡片不盖任何一列`)
 }
 
 // ===== 第8步：用例 7 —— 列距被压过之后，带框的字不许叠到隔壁列 =====
@@ -535,17 +531,97 @@ const BOX = { top: 0, height: 600, right: 1600 }
 }
 
 // ===== 给树留的带子：宽度怎么夹 =====
-console.log('用例 带子：设置多少给多少，但不超过聊天区一半、不超过 BAND.max、认不得就默认')
+console.log('用例 带子：设置多少给多少，但不超过聊天区 80%、不超过 BAND.max、认不得就默认')
 {
 	const { bandWidth, BAND } = pure
+	check(BAND.share === 0.8, `BAND.share 应为 0.8，实际 ${BAND.share}`)
 	check(bandWidth(240, 1200) === 240, '设置 240、聊天区 1200 → 240')
-	check(bandWidth(600, 900) === 450, `设置 600、聊天区 900 → 夹到一半 450，实际 ${bandWidth(600, 900)}`)
-	check(bandWidth(9999, 4000) === BAND.max, `再大也不超过 BAND.max=${BAND.max}`)
+	check(bandWidth(600, 900) === 600, `设置 600、聊天区 900 → 600，实际 ${bandWidth(600, 900)}`)
+	check(bandWidth(750, 900) === 720, `设置 750、聊天区 900 → 夹到 80% 即 720，实际 ${bandWidth(750, 900)}`)
+	check(bandWidth(9999, 4000) === 3200, `设置 9999、聊天区 4000 → 夹到 80% 即 3200，实际 ${bandWidth(9999, 4000)}`)
+	check(bandWidth(9999, 10000) === BAND.max, `聊天区超宽时也不超过 BAND.max=${BAND.max}，实际 ${bandWidth(9999, 10000)}`)
 	check(bandWidth(-5, 1200) === 0, '负数夹到 0')
 	check(bandWidth('x', 1200) === BAND.fallback, '认不得的值退回默认')
 	check(bandWidth(300) === 300, '不知道聊天区宽度时只按 BAND.max 夹')
-	check(pure.BANDS.includes(BAND.fallback) && pure.BANDS[0] === 0, '默认档在档位表里，第一档是 0（不占位）')
+	check(pure.BANDS.includes(BAND.fallback) && pure.BANDS[0] === 0 && pure.BANDS[pure.BANDS.length - 1] === BAND.max, '档位表覆盖 0..BAND.max，默认档在表里')
 	check(pure.bandText(0) === '不占位' && pure.bandText(240) === '240px', '读数')
+}
+
+// ===== 用例 10：有分支列时列距下限 26px =====
+console.log('用例 10：有分支列时列距至少 26px；无分支时老几何不变')
+{
+	check(MIN_BRANCH_LANE === 26, `MIN_BRANCH_LANE 应为 26，实际 ${MIN_BRANCH_LANE}`)
+	// 旧调用不传第 7 参：几何逐像素不变
+	const old = railLayout(BOX, 100, 12, 2)
+	check(old.lane === Z.lane, `无分支时列距维持 ${Z.lane}，实际 ${old.lane}`)
+	const oldExplicit = railLayout(BOX, 100, 12, 2, undefined, Infinity, 0)
+	check(oldExplicit.railWidth === old.railWidth && oldExplicit.lane === old.lane, 'minLane=0 必须等价于旧调用')
+
+	// 有分支：room 充足、S=1、三列 → lane 抬到 26
+	const branched = railLayout(BOX, 100, 12, 2, undefined, Infinity, MIN_BRANCH_LANE)
+	check(branched.lane === MIN_BRANCH_LANE, `有分支三列时列距应恰为 ${MIN_BRANCH_LANE}，实际 ${branched.lane}`)
+	check(Math.abs(Math.abs(branched.xOf(1) - branched.xOf(0)) - MIN_BRANCH_LANE) < 1e-9, '相邻两列圆心间距应为 26px')
+	check(branched.railWidth === Math.max(branched.edge, branched.edge) + 2 * MIN_BRANCH_LANE, '导轨宽 = edge + 2 * 26')
+	// 比星星还宽的列距下限：有宽形状时取两者较大
+	const star = (size) => drawnWidth(STAR, size)
+	const withStar = railLayout(BOX, 100, 12, 2, star, Infinity, MIN_BRANCH_LANE)
+	check(withStar.lane >= MIN_BRANCH_LANE && withStar.lane >= drawnWidth(STAR, withStar.dotSize) + withStar.z.laneGap, 'minLane 与最宽形状取较大者')
+	// room 不够时仍按 room 压（下限仍是 floor），minLane 不是硬下限
+	const tight = railLayout(BOX, 100, 12, 2, undefined, 50, MIN_BRANCH_LANE)
+	check(tight.railWidth <= 50 + 1e-9, `room=50 该压到 50 以内，实际 ${tight.railWidth}`)
+	console.log(`  三列 minLane=26 → lane=${branched.lane}、railWidth=${branched.railWidth}；无分支 lane=${old.lane} 不变`)
+}
+
+// ===== 用例 11：带子自动加宽公式（natural + PANE_MIN + 3*gap）、80% 上限与窄屏夹逼 =====
+console.log('用例 11：带分支时带子按 desired=natural+PANE_MIN+3*gap 自动加宽，宽度上限为聊天区 80%，窄屏按 room 压列距')
+{
+	check(PANE_MIN === 240 && PANE_EMPTY_MIN === 120, `PANE_MIN/PANE_EMPTY_MIN 应为 240/120，实际 ${PANE_MIN}/${PANE_EMPTY_MIN}`)
+	const gap = Z.gap
+	// 三列（maxColumn=2）：natural = edge + 2*26
+	const natural = railLayout(BOX, 100, 12, 2, undefined, Infinity, MIN_BRANCH_LANE).railWidth
+	const desired = natural + PANE_MIN + 3 * gap
+	const bandEff = pure.bandWidth(desired, 1600)
+	check(desired === natural + 240 + 3 * gap, `desired = natural + 240 + 3*gap（gap=${gap}），实际 ${desired}`)
+	check(bandEff === desired, `宽屏（1600）不夹，实际 ${bandEff}`)
+	const room = Math.max(0, bandEff - 3 * gap - PANE_MIN)
+	const layout = railLayout(BOX, 100, 12, 2, undefined, room, MIN_BRANCH_LANE)
+	const paneW = bandEff - layout.railWidth - 3 * gap
+	check(paneW === PANE_MIN, `面板宽应正好 ${PANE_MIN}，实际 ${paneW}`)
+	const paneLeft = BOX.right - bandEff + gap
+	const treeLeft = BOX.right - gap - layout.railWidth
+	check(treeLeft - (paneLeft + paneW) === gap, `面板右缘到树左缘应为 gap=${gap}，实际 ${treeLeft - (paneLeft + paneW)}`)
+	check(layout.railWidth === natural, 'room 充足时不压列距')
+
+	// 900 宽：9 列 desired=530（=230+240+60），80% 上限 720，不夹；room=230 仍不压列距
+	const box9 = { top: 0, left: 0, height: 600, right: 900, width: 900 }
+	const natural8 = railLayout(box9, 100, 12, 8, undefined, Infinity, MIN_BRANCH_LANE).railWidth
+	const desired8 = natural8 + PANE_MIN + 3 * gap
+	const band9 = pure.bandWidth(desired8, 900)
+	check(band9 === desired8, `900 宽下 desired=${desired8} 未超 80% 上限 720，实际 ${band9}`)
+	const room9 = Math.max(0, band9 - 3 * gap - PANE_MIN)
+	const laid9 = railLayout(box9, 100, 12, 8, undefined, room9, MIN_BRANCH_LANE)
+	const paneW9 = band9 - laid9.railWidth - 3 * gap
+	check(laid9.lane === MIN_BRANCH_LANE, `room 充足时列距应保持 26，实际 ${laid9.lane}`)
+	check(paneW9 >= PANE_MIN - 1e-9, `面板宽应 ≥240，实际 ${paneW9}`)
+
+	// 600 宽：80% 上限 480 < desired 530 → 夹到 480；room=180，压列距后仍给面板留 240
+	const box6 = { top: 0, left: 0, height: 600, right: 600, width: 600 }
+	const band6 = pure.bandWidth(desired8, 600)
+	const room6 = Math.max(0, band6 - 3 * gap - PANE_MIN)
+	const laid6 = railLayout(box6, 100, 12, 8, undefined, room6, MIN_BRANCH_LANE)
+	const paneW6 = band6 - laid6.railWidth - 3 * gap
+	check(band6 === 480, `600 聊天区带子夹到 80%=480，实际 ${band6}`)
+	check(laid6.lane < MIN_BRANCH_LANE, `窄屏应把 26 的列距压下来，实际 ${laid6.lane}`)
+	check(paneW6 >= PANE_MIN - 1e-9, `压完仍应给面板留 ≥240，实际 ${paneW6}`)
+
+	// 更窄：300 宽 → 80% 上限 240；railWidth=230 压不动，paneW=-50 < 120 → 面板不显示
+	const band3 = pure.bandWidth(desired8, 300)
+	const room3 = Math.max(0, band3 - 3 * gap - PANE_MIN)
+	const laid3 = railLayout({ top: 0, left: 0, height: 600, right: 300, width: 300 }, 100, 12, 8, undefined, room3, MIN_BRANCH_LANE)
+	const paneW3 = band3 - laid3.railWidth - 3 * gap
+	check(band3 === 240, `300 聊天区带子夹到 80%=240，实际 ${band3}`)
+	check(paneW3 < PANE_EMPTY_MIN, `极窄时 paneW=${paneW3} 应低于 ${PANE_EMPTY_MIN}（面板不显示）`)
+	console.log(`  宽屏 desired=${desired}、paneW=240；900 宽带子 ${band9} 不夹、列距 26；600 宽带子 ${band6}、列距 ${laid6.lane.toFixed(1)} 并留 240；300 宽 paneW=${paneW3.toFixed(1)} < 120`)
 }
 
 report()

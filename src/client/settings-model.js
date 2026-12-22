@@ -14,7 +14,7 @@ export const STEPS = Array.from({ length: RADIUS.max - RADIUS.min + 1 }, (_, i) 
 /** 「按层数」的档位：1..30，最后一格是"不省略"。 */
 export const LAYERS = Array.from({ length: DEPTH.max - DEPTH.min + 1 }, (_, i) => DEPTH.min + i).concat([DEPTH.off])
 
-/** 占位带子的档位：0..600px，每档 20。 */
+/** 占位带子的档位：0..BAND.max px，每档 20；实际生效宽度还会按聊天区 80% 夹。 */
 export const BANDS = Array.from({ length: (BAND.max - BAND.min) / BAND.step + 1 }, (_, i) => BAND.min + i * BAND.step)
 
 /**
@@ -165,10 +165,10 @@ export const FIELDS = [
 		hint: '点、连线、列间距、命中区一起等比例缩放。' },
 	// 聊天区右侧给树垫出来的带子。拖树左边那条分隔线也能改，存的是任意像素，滑杆只给整档。
 	{ field: 'railBand', kind: 'range', label: '对话树占位宽度', steps: BANDS, text: bandText, fallback: BAND.fallback, accept: Number.isFinite,
-		hint: '在聊天区右侧给树留一条带子，正文栏在剩下的宽度里居中。也可以直接拖树左边那条分隔线。0 = 不留，树只用正文旁边本来的空当。' },
-	// 左侧会话列表按对话树折叠（sidebar.js）。开关项，默认开。
-	{ field: 'sidebarFold', kind: 'switch', label: '侧栏按对话折叠', fallback: true, accept: (value) => typeof value === 'boolean',
-		hint: '左侧会话列表里，一棵树只占一行，分支收在树头底下，点箭头摊开。关掉就回到宿主原样，每条分支各占一行。' },
+		hint: '在聊天区右侧给树留一条带子，正文栏在剩下的宽度里居中。也可以直接拖树左边那条分隔线，最大占对话区域的 80%。0 = 不留，树只用正文旁边本来的空当。' },
+	// 左侧会话列表折叠已退役：字段保留只为兼容旧配置 / 宿主 schema，设置页不再显示。
+	{ field: 'sidebarFold', kind: 'switch', label: '侧栏按对话折叠', fallback: true, accept: (value) => typeof value === 'boolean', retired: true,
+		hint: '已停用。左侧会话列表不再折叠追问分支。' },
 	// 外观那八项是**算出来的**：每个角色两项（颜色 + 形状），字段名从 ROLES 查。
 	// 以前这八行是手写的，于是同一个字段名在 ROLES / FIELDS / ROWS 里各写一遍，
 	// 加第五个角色要改三处还不报错 —— 漏掉哪一处都是"设置里改了没反应"。

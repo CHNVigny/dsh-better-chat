@@ -5,13 +5,17 @@
  * 别处一律只用下面这个 `api` 对象。插件自己不碰会话数据，全是转调。
  */
 import { SETTINGS_NS } from './const.js'
-import { warn, postJson } from './net.js'
+import { h } from './runtime.js'
+import { warn, getJson, postJson } from './net.js'
 import { pinActiveTurn } from './hooks.js'
 import { settingsStore } from './settings-model.js'
 import { checkoutStore } from './checkout-store.js'
 import { AskTail } from './tail-ask.js'
 import { SettingsCard } from './ui-settings.js'
 import { Rail } from './rail.js'
+import { BranchesTab } from './bs-branches.js'
+import { installQuoteAsk } from './quote-ask.js'
+import { genuiHost } from './genui-host.js'
 
 export const inject = ['slots', 'sessions', 'workspaces']
 
@@ -68,6 +72,16 @@ export function apply(ctx) {
 		})
 	} catch (error) {
 		warn('接 0.2 宿主的会话服务失败，按 0.1.5 的路走', error)
+	}
+	// 把通用 sidechat 服务挂给 genui：缩略面板里声明的 surface 由 genui 的
+	// SidechatSurface adapter 接管（dsh-ui 围栏 → 交互组件，动作经 api.sendTo 发回分支）。
+	// 没装 genui 时没人调 registerSidechatSurfaceAdapter，服务对象无害；测试假 ctx 没 provide。
+	if (typeof ctx.provide === 'function') {
+		try {
+			ctx.provide('genuiSidechat', genuiHost.service)
+		} catch (error) {
+			warn('提供 genuiSidechat 服务失败，缩略图将不接管 dsh-ui 围栏', error)
+		}
 	}
 	/**
 	 * 切到某条会话：有 `uiWorkspace` 就走它，否则走 0.1.5 的 `sessions.open`。
@@ -184,12 +198,28 @@ export function apply(ctx) {
 		 */
 		reshape: (patch) => attempt('改树形失败', () => postJson('/shape', patch)),
 
+		/** 右侧面板：读一条分支自己的完整对话。 */
+		conversation: (id) => getJson('/conversation', { id }),
+
+		/**
+		 * 把一条消息发进某条会话（缩略图里 genui 组件的动作回传用）。
+		 * 走宿主 0.2 的会话上下文 `sessions.scope(id).get('conversation').send(text)`，
+		 * 与 genui 自己往 sidechat 发消息是同一条路；老宿主没有 scope 就直接报错。
+		 */
+		sendTo: async (id, text) => {
+			const scoped = typeof ctx.sessions.scope === 'function' ? ctx.sessions.scope(id) : undefined
+			const conversation = scoped && typeof scoped.get === 'function' ? scoped.get('conversation') : undefined
+			if (!conversation || typeof conversation.send !== 'function') throw new Error('当前宿主没有会话发送接口')
+			await conversation.send(text)
+		},
+
 		/**
 		 * 追问分支的写接口。成功即 checkoutStore.bump()（共享刷新信号）——
 		 * 并回 / 丢弃 / 重新打开不改会话列表，不 bump 的话 /outlines 不会重拉。
 		 * 失败原样抛给调用方（界面要在原地显示错误码），不吞。
 		 */
 		checkout: (body) => postJson('/checkout', body).then(bumped),
+		quoteAsk: (body) => postJson('/quote-ask', body).then(bumped),
 		resend: (body) => postJson('/checkout/resend', body).then(bumped),
 		mergeBranch: (body) => postJson('/branch/merge', body).then(bumped),
 		discardBranch: (body) => postJson('/branch/discard', body).then(bumped),
@@ -228,6 +258,9 @@ export function apply(ctx) {
 		'dsh-chat-tree: ask',
 	)
 
+	// 选中助手回复后的「引用文本追问」。原生选区浮层没有多动作 API，只能挂 DOM。
+	ctx.effect(() => installQuoteAsk(api), 'dsh-chat-tree: quote-ask')
+
 	// 设置卡片。两代宿主挂的地方不同（DESIGN.md「设置：两代宿主」）：
 	//   · 0.1.5：设置 → 插件 → 插件配置，一个 `<ul>` 按 namespace 派发
 	//     `settings.plugin.item`。host 没注册 namespace 的话宿主根本不会派发这个 key，静默缺席。
@@ -250,5 +283,44 @@ export function apply(ctx) {
 		)
 	} catch (error) {
 		warn('设置卡片注册失败', error)
+	}
+
+	// better-sidebar（可选插件，装了才露面）的「子对话」页签：把当前会话所在树的
+	// 追问 / 普通分支 / 多智能体子对话列出来，点一条直接跳过去。
+	// `betterSidebar` 服务晚到也没关系（cordis inject 等它）；没装这个插件就永远不触发。
+	// 注册失败只告警，绝不能让 dsh-chat-tree 自己起不来。
+	try {
+		ctx.inject(['betterSidebar'], (scoped) => {
+			scoped.effect(() => {
+				try {
+					return scoped.betterSidebar.registerTab({
+						id: 'dsh-chat-tree:branches',
+						title: () => '子对话',
+						description: () => '当前会话的追问分支、普通分支和多智能体子对话，点一条直接跳过去',
+						order: 50,
+						single: true,
+						// 一棵小树：一个根、三条分支，中间一个亮着的当前点。
+						icon: (size) => h('svg', {
+							width: size || 14, height: size || 14, viewBox: '0 0 16 16',
+							fill: 'none', stroke: 'currentColor', strokeWidth: 1.3,
+							strokeLinecap: 'round', strokeLinejoin: 'round',
+						},
+							h('path', { d: 'M8 1.5v3.2' }),
+							h('path', { d: 'M8 4.7 3.6 8M8 4.7 12.4 8' }),
+							h('circle', { cx: '8', cy: '1.8', r: '1.3', fill: 'currentColor', stroke: 'none' }),
+							h('circle', { cx: '3.6', cy: '10.2', r: '2.1' }),
+							h('circle', { cx: '12.4', cy: '10.2', r: '2.1' }),
+							h('path', { d: 'M3.6 12.3v2.2M12.4 12.3v2.2' }),
+						),
+						component: (props) => h(BranchesTab, Object.assign({}, props, { api })),
+					})
+				} catch (error) {
+					warn('子对话页签注册失败（better-sidebar）', error)
+					return () => {}
+				}
+			}, 'dsh-chat-tree: better-sidebar 子对话页')
+		})
+	} catch (error) {
+		warn('better-sidebar 接入失败', error)
 	}
 }

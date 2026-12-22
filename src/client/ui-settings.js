@@ -254,12 +254,14 @@ export function SettingsCard(props) {
 		])
 	}
 
-	/** 剩下的滑杆项（节点大小），仍然一项一行。 */
+	/** 剩下的滑杆项（节点大小、占位宽度），仍然一项一行。 */
 	const row = (spec) => {
 		const now = valueOf(spec.field)
-		const at = Math.max(0, spec.steps.indexOf(now))
+		// 拖分隔线存的是任意像素，不一定是 20 的整数倍；滑杆停到最近的一档，
+		// 读数仍显示真实值（否则 indexOf=-1 会把滑杆和读数都错显示成第 0 档）。
+		const at = spec.steps.reduce((best, step, index) => (Math.abs(step - now) < Math.abs(spec.steps[best] - now) ? index : best), 0)
 		return h('div', { key: spec.field, style: S.field }, [
-			head(spec.label, spec.text(spec.steps[at]), [spec.field]),
+			head(spec.label, spec.text(now), [spec.field]),
 			h('input', {
 				key: 'i', type: 'range', min: 0, max: spec.steps.length - 1, step: 1, value: at,
 				disabled: !on, style: S.range(on),
@@ -408,7 +410,7 @@ export function SettingsCard(props) {
 			? h('div', { key: 'b', style: S.body }, [
 					visible(),
 					...FIELDS.filter((spec) => spec.kind === 'range' && spec.group !== 'visible').map(row),
-					...FIELDS.filter((spec) => spec.kind === 'switch').map(flag),
+					...FIELDS.filter((spec) => spec.kind === 'switch' && spec.retired !== true).map(flag),
 					...ROWS.map(pair),
 					failed === '' ? null : h('p', { key: 'e', style: S.note, role: 'status' }, `保存失败：${failed}`),
 					on ? null : h('p', { key: 'w', style: S.note, role: 'status' }, `设置暂时不可写（状态 ${state.status || '未连接'}，模式 ${state.mode || '未知'}）。树按默认值画。`),

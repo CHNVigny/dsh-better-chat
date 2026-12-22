@@ -68,7 +68,7 @@ export function ownsLastTurn(entry, owner) {
 /**
  * 当前会话在 `owner` 这一轮尾部该显示哪些 pending merge。
  * 三条同时成立才显示：有 target 为当前会话的 pending merge；会话空闲且最后一轮已完成；
- * owner 属于最后一个已完成轮。否则空数组（fail-quiet）。
+ * owner 属于最后一个已完成轮。否则空数组（fail-quiet）。追问分支本身也可能成为并回目标（嵌套追问）。
  * @param outlines - `/outlines` 答复
  * @param sessionId - 当前会话 id
  * @param owner - 槽位 owner
@@ -81,7 +81,6 @@ export function pendingRowsFor(outlines, sessionId, owner) {
 	const sessions = Array.isArray(outlines.sessions) ? outlines.sessions : []
 	const session = sessions.find((item) => item && item.id === sessionId)
 	if (session === undefined || session.running === true) return []
-	if (session.checkout !== undefined) return []
 	const turns = Array.isArray(session.turns) ? session.turns : []
 	const last = turns[turns.length - 1]
 	if (last === undefined || last.done !== true) return []

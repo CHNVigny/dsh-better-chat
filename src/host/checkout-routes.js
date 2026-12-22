@@ -22,11 +22,110 @@ import { MERGE_MAX_NODES, buildMergeText, extractTurnConclusion, probeMergeInjec
 export const QUESTION_MAX_CHARS = 8000
 /** requestId 上限。 */
 export const REQUEST_ID_MAX_CHARS = 64
+/** 引用文本上限。 */
+export const QUOTE_MAX_CHARS = 8000
 
 /** 400：请求体形状不对。上下文写进日志，响应体只放 code。 */
 function badRequest(logger, detail) {
 	if (detail !== undefined) logger?.warn?.(`dsh-chat-tree: 请求体不合法（${detail}）`)
 	return new HttpError(400, 'checkout/bad-request')
+}
+
+/**
+ * 建追问子会话：与原生的 fork 等价，但 header 里直接写上 parentSession。
+ *
+ * 宿主原生 `sessionController.fork` 不写 `parentSession`；而 DSH 自己又把
+ * `parentSession` 当成「子智能体」标记来拼会话列表 —— 之后补写会导致
+ * 磁盘 header 与内存 header 不一致、`/api/session/list` 直接报错。
+ * billion-context 的 DSH 插件还依赖 `isSeeded && parentSession` 认一条 fork
+ * 会话并继承父会话的压缩态（#4215），缺了它就超模型窗口。
+ * 所以不走「先 fork 再补写」，按宿主同样的步骤自己建：seed 前缀 + 每个字段
+ * 与原生 fork 对齐，只多写 parentSession。任何一步做不了就返回 undefined，
+ * 由调用方回退到原生 fork。
+ * @returns 子会话 id；失败时 undefined
+ */
+async function forkChild(ctx, { sessionId, events, atSeq, logger }) {
+	const controller = ctx.sessionController
+	const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
+	const agents = ctx.agents
+	const apiAgents = controller?.agents
+	const defaultModel = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+	const canCustom =
+		query !== undefined &&
+		typeof query.observeSession === 'function' &&
+		agents !== undefined &&
+		typeof agents.create === 'function' &&
+		apiAgents !== undefined &&
+		typeof apiAgents.composeAgent === 'function' &&
+		typeof apiAgents.presetForObservation === 'function' &&
+		defaultModel !== undefined &&
+		typeof defaultModel.currentSelection === 'function'
+
+	if (canCustom) {
+		let observation
+		let childId
+		let created = false
+		try {
+			observation = await query.observeSession(sessionId)
+			const boundaryIndex = observation.events?.findIndex?.((event) => event?.seq === atSeq) ?? -1
+			if (boundaryIndex < 0) throw new Error(`边界事件 ${atSeq} 不存在`)
+			const seed = observation.events.slice(0, boundaryIndex + 1)
+			seed.push({
+				type: 'session/end-seed',
+				seq: atSeq + 1,
+				time: observation.events[boundaryIndex].time,
+				data: { inherited: true },
+			})
+			const composition = await apiAgents.composeAgent(apiAgents.presetForObservation(observation))
+			const selection = defaultModel.currentSelection()
+			childId = `session-${randomUUID()}`
+			await agents.create({
+				sessionId: childId,
+				seed,
+				inheritedEventCount: atSeq + 1,
+				meta: {
+					...(observation.header.cwd === undefined ? {} : { cwd: observation.header.cwd }),
+					parentSession: sessionId,
+					isSeeded: true,
+					...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
+				},
+				agentOptions: { provider: selection.provider, model: selection.model },
+				setup: composition.setup,
+			})
+			created = true
+			const workspaces = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry')?.list?.() ?? [] : []
+			const workspace = workspaces.find((item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
+			if (workspace !== undefined && typeof workspace.attachSession === 'function') {
+				try {
+					await workspace.attachSession(childId)
+				} catch (error) {
+					logger?.warn?.(`dsh-chat-tree: 子会话没挂上工作区 ${childId}（${String(error?.message ?? error)}）`)
+				}
+			}
+			return childId
+		} catch (error) {
+			if (created && typeof childId === 'string') return childId
+			logger?.warn?.(`dsh-chat-tree: 自定义 fork 失败 ${sessionId}（${String(error?.message ?? error)}）`)
+		} finally {
+			try {
+				observation?.[Symbol.dispose]?.()
+			} catch {
+				/* 关观察句柄失败不影响结果 */
+			}
+		}
+	}
+
+	if (controller === undefined || typeof controller.fork !== 'function') {
+		logger?.warn?.('dsh-chat-tree: sessionController.fork 不可用，无法建追问分支')
+		return undefined
+	}
+	try {
+		const forked = await controller.fork({ sessionId, atSeq })
+		return forked?.sessionId
+	} catch (error) {
+		logger?.warn?.(`dsh-chat-tree: fork 失败 ${sessionId}（${String(error?.code ?? error?.message ?? error)}）`)
+		return undefined
+	}
 }
 
 /** 非空字符串且不超过上限。 */
@@ -37,6 +136,12 @@ function isText(value, max) {
 /** 非负安全整数。 */
 function isNonNegInt(value) {
 	return Number.isSafeInteger(value) && value >= 0
+}
+
+/** 把选中文字写成 Markdown 引用块，再附上追问。 */
+export function quotePromptText(quote, question) {
+	const body = quote.split(/\r?\n/).map((line) => (line === '' ? '>' : `> ${line}`)).join('\n')
+	return `${body}\n\n${question}`
 }
 
 /** 读一个会话的全部事件（只读句柄，照 outlineOf 的开合方式）。 */
@@ -62,7 +167,7 @@ function localTurnsOf(events) {
  * 建路由处理函数。
  * @param ctx - 插件 context（需要 sessionPersistence / sessionController / agents）
  * @param deps - `{ checkout, logger?, loadLlm?, graft?, scheduleGraftRetry?, isClaudeSession?, now?, newId? }`
- * @returns `{checkout, resend, mergeBranch, discardBranch, reopenBranch}`
+ * @returns `{checkout, quoteAsk, resend, mergeBranch, discardBranch, reopenBranch}`
  */
 export function createCheckoutRoutes(ctx, deps) {
 	const checkout = deps.checkout
@@ -77,6 +182,8 @@ export function createCheckoutRoutes(ctx, deps) {
 	// 同 requestId 的在途建分支任务：并发双击/重试共享一次 fork/prompt，
 	// 避免各建一条分支（后面那条还会因为 childId 冲突写盘失败）。
 	const inflightCheckouts = new Map()
+	const inflightQuotes = new Map()
+	const turnLocks = new Map()
 
 	/** 写盘失败统一回 500；日志留原始错误。 */
 	const writeFailed = (what, error) => {
@@ -133,28 +240,17 @@ export function createCheckoutRoutes(ctx, deps) {
 		const outline = foldOutline(events)
 		const turnEntry = outline.turns.find((entry) => entry.turn === cutTurn)
 		if (turnEntry?.rewound === true) throw new HttpError(409, 'checkout/turn-rewound')
+		// 继承来的轮次不属于当前会话，不能拿它的回答当切点；自己在本分支里问出来的轮次可以继续开追问。
 		if (turnEntry?.inherited === true) throw new HttpError(409, 'checkout/parent-is-branch')
 
-		// 4. 门禁。
-		if (checkout.isCheckoutBranch(sessionId)) throw new HttpError(409, 'checkout/parent-is-branch')
+		// 4. 门禁。追问分支里允许继续追问（嵌套分支），只要切点是它自己的轮次。
 		if (isSubagentFork(header)) throw new HttpError(409, 'checkout/parent-is-subagent')
 		if (status(sessionId) !== 'idle') throw new HttpError(409, 'checkout/parent-busy')
 
-		// 5. 原生 fork。
+		// 5. 建 fork 子会话（带上 parentSession，bili 继承压缩态用）。
 		const controller = ctx.sessionController
-		if (controller === undefined || typeof controller.fork !== 'function') {
-			logger?.warn?.('dsh-chat-tree: sessionController.fork 不可用，无法建追问分支')
-			throw new HttpError(502, 'checkout/fork-failed')
-		}
 		let atSeq = end.seq
-		let childId
-		try {
-			const forked = await controller.fork({ sessionId, atSeq })
-			childId = forked?.sessionId
-		} catch (error) {
-			logger?.warn?.(`dsh-chat-tree: fork 失败 ${sessionId}（${String(error?.code ?? error?.message ?? error)}）`)
-			throw new HttpError(502, 'checkout/fork-failed')
-		}
+		const childId = await forkChild(ctx, { sessionId, events, atSeq, logger })
 		if (typeof childId !== 'string' || childId.length === 0) {
 			logger?.warn?.(`dsh-chat-tree: fork 没返回 sessionId（${sessionId}）`)
 			throw new HttpError(502, 'checkout/fork-failed')
@@ -462,17 +558,220 @@ export function createCheckoutRoutes(ctx, deps) {
 		return { branch: checkout.getBranch(branchId) ?? branch }
 	}
 
-	return { checkout: checkoutRoute, resend, mergeBranch, discardBranch, reopenBranch }
+
+	/** 同一回复（父会话 + turn）的引用追问串行执行：两条并发请求只能复用同一条分支。 */
+	const withTurnLock = (key, task) => {
+		const previous = turnLocks.get(key) ?? Promise.resolve()
+		const run = previous.catch(() => {}).then(task)
+		const tail = run.then(
+			() => undefined,
+			() => undefined,
+		)
+		turnLocks.set(key, tail)
+		tail.then(() => {
+			if (turnLocks.get(key) === tail) turnLocks.delete(key)
+		})
+		return run
+	}
+
+	/**
+	 * POST /quote-ask：在助手回复里选中一段文字后追问。
+	 * 同一条回复（parent + cutTurn）沿用同一子会话；不同回复各开一条分支。
+	 * @param body - `{sessionId, turn, quote, question, requestId}`
+	 * @returns `{branch, existing?, deduped?, warning?}`
+	 */
+	async function quoteAsk(body) {
+		if (body === null || typeof body !== 'object' || Array.isArray(body)) throw badRequest(logger, 'body 不是对象')
+		const { sessionId, turn, quote, question, requestId } = body
+		if (!isText(sessionId, 4096)) throw badRequest(logger, 'sessionId')
+		if (!Number.isSafeInteger(turn) || turn < 1) throw badRequest(logger, 'turn')
+		if (!isText(quote, QUOTE_MAX_CHARS)) throw badRequest(logger, 'quote')
+		if (!isText(question, QUESTION_MAX_CHARS)) throw badRequest(logger, 'question')
+		if (!isText(requestId, REQUEST_ID_MAX_CHARS)) throw badRequest(logger, 'requestId')
+
+		const running = inflightQuotes.get(requestId)
+		if (running !== undefined) return running
+		const key = `${sessionId}:${turn}`
+		const task = withTurnLock(key, () => executeQuoteAsk({ sessionId, turn, quote, question, requestId })).finally(() => {
+			if (inflightQuotes.get(requestId) === task) inflightQuotes.delete(requestId)
+		})
+		inflightQuotes.set(requestId, task)
+		return task
+	}
+
+	/** 引用追问真正做事：同一回复复用 open 分支，否则 fork 一条新分支。 */
+	async function executeQuoteAsk({ sessionId, turn, quote, question, requestId }) {
+		const text = quotePromptText(quote.trim(), question.trim())
+
+		// requestId 幂等：同一请求重试时不再建分支；上次 prompt 没发出去才补发。
+		const byRequest = checkout.branchByRequestId(requestId)
+		if (byRequest !== undefined) {
+			if (byRequest.parent !== sessionId || byRequest.cutTurn !== turn) {
+				throw badRequest(logger, 'requestId 属于别的会话或轮次')
+			}
+			if (byRequest.questionSent === true) return { branch: byRequest, deduped: true }
+			if (byRequest.status !== 'open') throw new HttpError(409, 'checkout/branch-closed')
+			return await promptQuoteBranch(byRequest.id, requestId, text, false)
+		}
+
+		// 读父会话：必须找到这一轮已完成的回答。
+		const snapshots = await ctx.sessionPersistence.list()
+		const snapshot = Array.isArray(snapshots) ? snapshots.find((item) => item?.header?.id === sessionId) : undefined
+		if (snapshot === undefined) throw new HttpError(404, 'checkout/session-not-found')
+		const header = snapshot.header
+		let events
+		try {
+			events = await readEvents(ctx, sessionId)
+		} catch (error) {
+			logger?.warn?.(`dsh-chat-tree: 读父会话日志失败 ${sessionId}（${String(error?.message ?? error)}）`)
+			throw new HttpError(404, 'checkout/session-not-found')
+		}
+		const end = events.find((event) => event !== null && typeof event === 'object' && event.type === 'turn/end' && (event.data?.turn ?? event.turn) === turn)
+		if (end === undefined) throw new HttpError(409, 'checkout/anchor-not-found')
+		if (end.data?.reason?.kind !== 'completed') throw new HttpError(409, 'checkout/turn-not-complete')
+		if (extractTurnConclusion(events, turn) === undefined) throw new HttpError(409, 'checkout/no-answer')
+		const outline = foldOutline(events)
+		const turnEntry = outline.turns.find((entry) => entry.turn === turn)
+		if (turnEntry?.rewound === true) throw new HttpError(409, 'checkout/turn-rewound')
+		if (turnEntry?.inherited === true) throw new HttpError(409, 'checkout/parent-is-branch')
+
+		// 子智能体不能当父会话；追问分支里允许继续追问，只看切点是不是它自己的轮次（上面已查 inherited）。
+		if (isSubagentFork(header)) throw new HttpError(409, 'checkout/parent-is-subagent')
+
+		// 同一条回复已有分支：复用其中最新的 open 分支（多个不同追问都算同一子会话）。
+		const related = Object.entries(checkout.read().branches)
+			.map(([id, branch]) => Object.assign({ id }, branch))
+			.filter((branch) => branch.parent === sessionId && branch.cutTurn === turn)
+		const open = related
+			.filter((branch) => branch.status === undefined || branch.status === 'open')
+			.sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')))
+		const reused = open[open.length - 1]
+		if (reused !== undefined) return await promptQuoteBranch(reused.id, requestId, text, true)
+		if (related.length > 0) throw new HttpError(409, 'checkout/branch-closed')
+
+		// 新开分支前要求父会话空闲（与 /checkout 一致）。
+		if (status(sessionId) !== 'idle') throw new HttpError(409, 'checkout/parent-busy')
+		const controller = ctx.sessionController
+		let atSeq = end.seq
+		const childId = await forkChild(ctx, { sessionId, events, atSeq, logger })
+		if (typeof childId !== 'string' || childId.length === 0) {
+			logger?.warn?.(`dsh-chat-tree: fork 没返回 sessionId（${sessionId}）`)
+			throw new HttpError(502, 'checkout/fork-failed')
+		}
+
+		// 写账本（prompt 之前；写失败不删子会话）。
+		try {
+			await checkout.addBranch({
+				id: childId,
+				parent: sessionId,
+				cutSeq: atSeq,
+				cutTurn: turn,
+				question: question.trim(),
+				requestId,
+				questionSent: false,
+				status: 'open',
+				createdAt: now(),
+				nodes: {},
+				history: [],
+			})
+			lineage.set(childId, sessionId)
+		} catch (error) {
+			throw writeFailed(`写分支账本 ${childId} `, error)
+		}
+
+		// 补跑 graft（dsh-claude；必须在 prompt 之前）。
+		let warning
+		let graftResult
+		if (isClaudeFn(sessionId)) {
+			let result
+			try {
+				result = graftFn(childId, sessionId, turn, (id) => status(id) !== 'idle')
+			} catch (error) {
+				logger?.warn?.(`dsh-chat-tree: 补接上下文异常 ${childId}（${String(error?.message ?? error)}）`)
+				result = { grafted: false, reason: 'bad-request' }
+			}
+			graftResult = result
+			const ok =
+				result?.grafted === true ||
+				result?.reason === 'native-context-is-enough' ||
+				result?.reason === 'child-already-bound'
+			if (!ok) {
+				if (result?.reason === 'parent-busy') {
+					try {
+						scheduleGraftRetryFn(ctx, childId, sessionId, turn)
+					} catch (error) {
+						logger?.warn?.(`dsh-chat-tree: 排补接重试失败 ${childId}（${String(error?.message ?? error)}）`)
+					}
+				} else {
+					logger?.warn?.(`dsh-chat-tree: 追问分支没接上上下文 ${childId}（${String(result?.reason ?? 'unknown')}）`)
+					warning = 'checkout/graft-skipped'
+				}
+			}
+		}
+
+		try {
+			if (typeof controller.prompt !== 'function') throw new Error('sessionController.prompt 不可用')
+			await controller.prompt(
+				{ requestId, sessionId: childId, mode: 'queue', content: [{ type: 'text', text }] },
+				new AbortController().signal,
+			)
+		} catch (error) {
+			logger?.warn?.(`dsh-chat-tree: 引用追问没发出去 ${childId}（${String(error?.code ?? error?.message ?? error)}）`)
+			warning = 'checkout/prompt-failed'
+		}
+		if (warning !== 'checkout/prompt-failed') {
+			try {
+				await checkout.updateBranch(childId, { questionSent: true })
+			} catch (error) {
+				logger?.warn?.(`dsh-chat-tree: 记 questionSent 失败 ${childId}（${String(error?.message ?? error)}）`)
+			}
+		}
+		let branch = checkout.getBranch(childId)
+		if (branch !== undefined && graftResult !== undefined) branch = Object.assign({}, branch, { graft: graftResult })
+		return { branch, ...(warning !== undefined ? { warning } : {}) }
+	}
+
+	/** 把引用追问发进已有子会话，并维护 questionSent。 */
+	async function promptQuoteBranch(branchId, requestId, text, existing) {
+		const controller = ctx.sessionController
+		let warning
+		try {
+			if (controller === undefined || typeof controller.prompt !== 'function') throw new Error('sessionController.prompt 不可用')
+			await controller.prompt(
+				{ requestId, sessionId: branchId, mode: 'queue', content: [{ type: 'text', text }] },
+				new AbortController().signal,
+			)
+		} catch (error) {
+			logger?.warn?.(`dsh-chat-tree: 引用追问没发出去 ${branchId}（${String(error?.code ?? error?.message ?? error)}）`)
+			warning = 'checkout/prompt-failed'
+		}
+		if (warning === undefined) {
+			const current = checkout.getBranch(branchId)
+			if (current !== undefined && current.questionSent !== true) {
+				try {
+					await checkout.updateBranch(branchId, { questionSent: true })
+				} catch (error) {
+					logger?.warn?.(`dsh-chat-tree: 记 questionSent 失败 ${branchId}（${String(error?.message ?? error)}）`)
+				}
+			}
+		}
+		const branch = checkout.getBranch(branchId)
+		return { branch, ...(existing ? { existing: true } : {}), ...(warning !== undefined ? { warning } : {}) }
+	}
+
+	return { checkout: checkoutRoute, quoteAsk, resend, mergeBranch, discardBranch, reopenBranch }
 }
 
 /**
  * `/outlines` 顶层的增量字段：本 cwd 的分支记录 + 仅 pending 的并回记录。
+ * `branchIds` 是账本里**全部** checkout 分支会话 id（不限 cwd），给左侧会话列表
+ * 跨工作区隐藏分支行用；`branches` / `merges` 仍只带本 cwd 的（树和面板要用的）。
  * @param checkout - 账本句柄
  * @param sessions - `collect()` 返回的会话记录（本 cwd 的）
- * @returns `{branches, merges}`，都是带 `id` 的数组
+ * @returns `{branchIds, branches, merges}`，branches/merges 是带 `id` 的数组
  */
 export function outlinesMeta(checkout, sessions) {
-	if (checkout === undefined || checkout === null) return { revision: 0, branches: [], merges: [] }
+	if (checkout === undefined || checkout === null) return { revision: 0, branchIds: [], branches: [], merges: [] }
 	const state = checkout.read()
 	const ids = new Set((Array.isArray(sessions) ? sessions : []).map((session) => session?.id).filter((id) => typeof id === 'string'))
 	const branches = Object.entries(state.branches)
@@ -481,6 +780,7 @@ export function outlinesMeta(checkout, sessions) {
 	const merges = Object.entries(state.merges)
 		.filter(([, merge]) => merge !== null && typeof merge === 'object' && merge.consumedAt == null && ids.has(merge.target))
 		.map(([id, merge]) => Object.assign({ id }, merge))
+	const branchIds = Object.keys(state.branches)
 	// revision 给客户端写操作带回（merge / discard / reopen 都要校验）
-	return { revision: state.revision, branches, merges }
+	return { revision: state.revision, branchIds, branches, merges }
 }

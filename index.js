@@ -4,7 +4,7 @@
  * 干三件事：
  *   ① 听 `agent/created`，每条新分支一出生就接管（修掉原生 fork 的两个缺陷）→ src/host/adopt.js
  *   ② 注册设置 namespace → src/host/settings.js
- *   ③ 开三个路由 → outlines / shape / icon
+ *   ③ 开路由 → outlines / conversation / shape / icon …
  *
  * 【想改点什么，去哪个文件】
  *   日志怎么折成轮次 ······ src/host/outline.js
@@ -24,7 +24,7 @@ import { createCheckout } from './src/host/checkout.js'
 import { REQUEST_ID_MAX_CHARS, QUESTION_MAX_CHARS, createCheckoutRoutes, outlinesMeta } from './src/host/checkout-routes.js'
 import { MERGE_MAX_NODES, reconcileOutlines, registerMergeInject } from './src/host/merge-inject.js'
 import { collect } from './src/host/collect.js'
-import { cacheKeyOf, effectiveForkTurn, shadowedSeqs } from './src/host/outline.js'
+import { CONVERSATION_MAX_CHARS, allText, cacheKeyOf, effectiveForkTurn, foldConversation, readSessionEvents, shadowedSeqs } from './src/host/outline.js'
 import { patchLabels, readLabels } from './src/host/labels.js'
 import { graft } from './src/host/graft.js'
 import { HttpError, raw, route } from './src/host/http.js'
@@ -60,7 +60,7 @@ export const Config = SETTINGS_SCHEMA
 // 对外出口。测试和别人从这里取，别直接 import src/ 里的文件 ——
 // 那些是内部结构，哪天拆了合了不该惊动外面。
 export { SETTINGS_NS, SETTINGS_SCHEMA, graft, reshape }
-export { foldOutline } from './src/host/outline.js'
+export { foldOutline, foldConversation, allText, readSessionEvents, CONVERSATION_MAX_CHARS } from './src/host/outline.js'
 
 /** 内部件出口，仅供离线测试（cordis 只读 name/inject/apply）。 */
 export const __test = {
@@ -69,6 +69,28 @@ export const __test = {
 	statusProbe, rewindStateOf, markRewound, turnHidden, SIDECAR_QUIET_MS,
 	collect, shadowedSeqs, effectiveForkTurn, cacheKeyOf, readLabels, patchLabels,
 	createCheckout, createCheckoutRoutes, outlinesMeta, MERGE_MAX_NODES, reconcileOutlines, registerMergeInject,
+	foldConversation, allText, readSessionEvents, CONVERSATION_MAX_CHARS, conversationOf,
+}
+
+/**
+ * GET /conversation 的答复：校验 id、读事件、折完整对话。
+ * @param ctx - 插件 context（需要 sessionPersistence）
+ * @param id - query 里的会话 id
+ * @returns `{id, title, turns}`
+ */
+export async function conversationOf(ctx, id) {
+	if (typeof id !== 'string' || id.trim().length === 0 || id.length > 128) throw new HttpError(400, 'id 参数无效')
+	let events
+	try {
+		events = await readSessionEvents(ctx, id)
+	} catch (error) {
+		throw new HttpError(404, '读不到这个会话')
+	}
+	const { title, turns } = foldConversation(events)
+	// 这个会话现在还在不在跑：前端 `api.status` 的快照对刚 fork 出来的分支可能还是旧的（列表里
+	// row.running=false），不能当唯一依据；这里直接问宿主 agent 状态（三态，unknown 时省略字段）。
+	const status = statusProbe(ctx)(id)
+	return status === 'unknown' ? { id, title, turns } : { id, title, turns, running: status === 'running' }
 }
 
 /**
@@ -153,6 +175,9 @@ export function apply(ctx) {
 		},
 	})
 
+	// 右侧面板看整段对话（只读）。
+	route(ctx, '/conversation', { GET: ({ query }) => conversationOf(ctx, query.get('id')) })
+
 	// 改名 / 收藏 / 收藏图标 / 收藏颜色。存在宿主这边，换浏览器、上手机都还在。
 	route(ctx, '/labels', {
 		GET: () => readLabels(),
@@ -161,6 +186,7 @@ export function apply(ctx) {
 
 	route(ctx, '/checkout', { POST: ({ body }) => routes.checkout(body) })
 	route(ctx, '/checkout/resend', { POST: ({ body }) => routes.resend(body) })
+	route(ctx, '/quote-ask', { POST: ({ body }) => routes.quoteAsk(body) })
 	route(ctx, '/branch/merge', { POST: ({ body }) => routes.mergeBranch(body) })
 	route(ctx, '/branch/discard', { POST: ({ body }) => routes.discardBranch(body) })
 	route(ctx, '/branch/reopen', { POST: ({ body }) => routes.reopenBranch(body) })

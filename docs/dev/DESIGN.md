@@ -323,18 +323,20 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 
 | 类型 | 判定（优先级从高到低） | 树上表现 | 允许动作 |
 |---|---|---|---|
-| **追问分支（checkout）** | `branches.json` 的 `branches[sessionId]` 存在（**显式标记，权威**） | 正常节点 + 追问摘要徽标；`status !== 'open'` 灰显 | 查看、继续聊、并回、丢弃、重新打开 |
+| **追问分支（checkout）** | `branches.json` 的 `branches[sessionId]` 存在（**显式标记，权威**） | 正常节点 + 追问摘要徽标；`status !== 'open'` 灰显 | 查看、继续聊、继续追问（嵌套分支，切点仅限自有轮次）、并回、丢弃、重新打开 |
 | **多智能体分叉（subagent）** | 统一门禁 `isSubagentFork(header)` = `header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0`，且**没有** checkout 记录 | 正常节点 + 「多智能体」徽标，**只读** | 仅查看；可见性靠 `reachesVisibleAncestor` 补进 `visible`（带防环） |
 | **原生 / 历史 fork** | 有 `parentSession`（或 `lineage` 有父）但既非 checkout 也非 subagent | 与以前一致 | 与以前一致（＋ / 合并 / 分离 / 删除） |
 | **主会话** | 树根 | 空根节点（`rootKeyOf`） | 全部 |
 
 - **为什么不能只看 `parentSession`**：原生 fork 不写它（见 NATIVE-BASELINE），subagent 也写它，两类会撞；checkout 的权威标记只能是 overlay，`parentSession` / `lineage` 只是兜底。`collect` 每次重算时 `lineage` = `header.parentSession ?? checkout.parentOf(id)`，**没有父就不写**（不再写 `undefined`）。
+- **建子会话时写 `parentSession`**：宿主原生 fork 不写 `parentSession`，但 billion-context 的 DSH 插件要靠 `isSeeded && parentSession` 才认 fork、继承父会话的压缩态（#4215）；缺了它，子会话拿到压缩前的原始前缀，长对话会直接超模型窗口。DSH 0.2.2 自己也把 `parentSession` 当子智能体标记来拼会话列表，所以**不能** fork 后只改内存里的 header —— 会造成磁盘 header 与内存 header 不一致，`/api/session/list` 直接报错。现在 `checkout-routes.js` 的 `forkChild` 按宿主原生 fork 的步骤自己建子会话（`sessionQuery.observeSession` 取前缀 → 拼 `session/end-seed` → `agents.create`，`meta` 里直接写 `parentSession` + `isSeeded`），`parentSession` 随 header 落盘，两边一致；拿不到宿主内部服务时回退原生 `sessionController.fork`。账本的权威标记不变，`parentSession` 只是让宿主/插件侧辨认更顺。
 - **分支局部节点**：`foldOutline` 折出 `inherited`（继承段）、`rewound`（被 replace 的提问行）、`forkTurn = effectiveForkTurn`。并回面板只列 `!inherited && !rewound` 的轮次；已并回的不可再选，已丢弃的灰显、重新打开后可再选。
+- **嵌套追问**：追问分支里自己的轮次可以继续开追问，新分支的 `parent` 就是这条分支（账本形成分支树，`related` 按 `parent + cutTurn` 归组）。继承来的轮次（`entry.inherited === true`）不能当切点（`checkout/parent-is-branch`，文案提示去原对话里问）；客户端追问入口/引用追问按钮对 `inherited` 轮次隐藏，对分支自有轮次照常显示。门禁不再按「父是 checkout 分支」整条拦，只按切点是否属于该会话自己。
 
 ### 存储：`branches.json`
 
 `$DSH_HOME/plugins/dsh-chat-tree/branches.json`，与 `shape.json` 同目录。`{version:1, revision, branches:{childId:{parent,cutSeq,cutTurn,question,requestId,questionSent,status:'open'|'merged'|'discarded',createdAt,nodes:{turn:'merged'|'discarded'},history:[…]}}, merges:{mergeId:{branch,target,nodes,text,createdAt,consumedAt,mainSeq}}}`。
-规矩同 shape：容错读（`version !== 1` / 字段缺失 → 当空 + warn，**不覆写**）；`atomicWrite` 落盘；进程内 promise 链串行写（读-改-写不丢补丁）；`apply()` 读一次进内存，写后重载；`requestId` 建索引做幂等。`gc(knownSessionIds, now)` 只删「会话列表里已不存在且 createdAt 早于 30 天前」的分支记录及其 merge（`createdAt` 缺失/非法也按可删）；**目前尚无生产调用点**（仅单测），账本会只增不减，待后续接线。`markConsumed` 先把内存置为已消费再落盘：落盘失败只 warn 返回 `false`，本进程不会重复注入，磁盘由日志对账（T4）补；进程崩溃窗口的极端情形见审查建议项。`/outlines` 增量下发 `branches`（子会话或父在本 cwd）与 `merges`（**仅 pending**：`consumedAt == null`）。
+规矩同 shape：容错读（`version !== 1` / 字段缺失 → 当空 + warn，**不覆写**）；`atomicWrite` 落盘；进程内 promise 链串行写（读-改-写不丢补丁）；`apply()` 读一次进内存，写后重载；`requestId` 建索引做幂等。`gc(knownSessionIds, now)` 只删「会话列表里已不存在且 createdAt 早于 30 天前」的分支记录及其 merge（`createdAt` 缺失/非法也按可删）；**目前尚无生产调用点**（仅单测），账本会只增不减，待后续接线。`markConsumed` 先把内存置为已消费再落盘：落盘失败只 warn 返回 `false`，本进程不会重复注入，磁盘由日志对账（T4）补；进程崩溃窗口的极端情形见审查建议项。`/outlines` 增量下发 `branches`（子会话或父在本 cwd，供树/面板用）、`branchIds`（账本里**全部** checkout 分支 id，不限 cwd，供左栏跨工作区隐藏）与 `merges`（**仅 pending**：`consumedAt == null`）。
 
 ### 流程：`POST /checkout`
 
@@ -343,18 +345,22 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 1. 校验 body（`sessionId` / `anchorSeq` 非负安全整数 / `question` ≤ 8000 / `requestId` ≤ 64）→ `400 checkout/bad-request`。
 2. `requestId` 命中 → `200 {branch, deduped:true}`。
 3. 只读父会话**日志**（不读旁车）：`type==='turn/end' && seq >= anchorSeq` 的第一条 → `atSeq`、`cutTurn`。找不到 → `checkout/anchor-not-found`；`data.reason?.kind !== 'completed'` → `checkout/turn-not-complete`；该轮没有带文本的收尾助手回答 → `checkout/no-answer`；`foldOutline` 后该轮 `rewound` → `checkout/turn-rewound`、`inherited` → `checkout/parent-is-branch`。
-4. 门禁：父是 checkout 分支 → `checkout/parent-is-branch`；`isSubagentFork` → `checkout/parent-is-subagent`；`statusProbe` 不是 `idle`（`unknown` 按在跑，fail-closed）→ `checkout/parent-busy`。
+4. 门禁：`isSubagentFork` → `checkout/parent-is-subagent`；`statusProbe` 不是 `idle`（`unknown` 按在跑，fail-closed）→ `checkout/parent-busy`。父是追问分支时允许继续追问，只要切点是它自己的轮次（继承轮次已在第 3 步被拦）。
 5. `ctx.sessionController.fork({sessionId, atSeq})`（失败 / 没返回 sessionId → `502 checkout/fork-failed`）。
 6. **先写 overlay**（`questionSent:false`，`revision+1`，同步 `lineage.set`）→ 写失败 `500 checkout/overlay-write-failed`，不删已建出的子会话。
 7. dsh-claude 会话在 **prompt 之前**显式补跑一次 `graft(childId, parent, cutTurn, isBusy)`（`agent/created` 时父还没在 overlay 里，接不上）；`parent-busy` 则 `scheduleGraftRetry`；其余失败只 warn + 返回 `200 + warning:'checkout/graft-skipped'`。
 8. `sessionController.prompt({requestId, sessionId: childId, mode:'queue', content:[{type:'text',text:question}]})` → 成功写 `questionSent:true`；失败仍 `200 + warning:'checkout/prompt-failed'`，客户端给「重发」（`POST /checkout/resend`，同 `requestId` 幂等）。
 9. `200 {branch, warning?}`，**不等回答、不自动切视图**。
 
+### 引用文本追问（`POST /quote-ask`）
+
+原生选区浮层（`dsh-message-quotes` 的 `uiConversation.interactions`）一次只渲染首个认领动作，没有多动作 API；所以「引用文本追问」由 `src/client/quote-ask.js` 在 `[data-text-interaction-surface]` 上注入第二个按钮（仅助手正文 `assistant-step`、非 `reasoning`、非继承轮次可选；追问分支自有轮次也可以），点开浮层写追问。发送按钮文字用 `--dsw-alias-label-primary-foreground`，深色主题下不会变成白底白字。body `{sessionId, turn, quote, question, requestId}`（均 ≤ 8000/64）；同一 `requestId` 幂等；**同一父会话 + 同一 `cutTurn`（即同一条回复）复用最近的 open 分支**，不同回复各开一条分支；只有已关闭分支时 `409 checkout/branch-closed`（先在分支面板重新打开）；无分支时按该轮 `turn/end.seq` 走与 `/checkout` 相同的 fork/门禁/overlay/graft/prompt 流程，追问文本为 Markdown 引用块（每行 `> `，空行 `>`）加空行后的追问。`prompt` 失败仍 `200 + warning:'checkout/prompt-failed'`，与 `/checkout` 一样可同 `requestId` 重试补发；客户端成功/失败都选中该分支（失败保留浮层和草稿）。`/quote-ask` 的写成功后与 `/checkout` 一样 `bump()`。
+
 ### 路由与错误码
 
-新增（全部走 `route()`，鉴权 `connection.requestRejection` fail-closed 503，POST 仅 JSON 且 64 KiB 上限，出错一律 `{error:string}`）：`POST /checkout`、`POST /checkout/resend`、`POST /branch/merge`、`POST /branch/discard`、`POST /branch/reopen`。`/outlines` 不新增 GET，只加 `branches` / `merges` / 每会话 `origin` / `delegationDepth` / `checkout` 字段。
+新增（全部走 `route()`，鉴权 `connection.requestRejection` fail-closed 503，POST 仅 JSON 且 64 KiB 上限，出错一律 `{error:string}`）：`POST /checkout`、`POST /checkout/resend`、`POST /quote-ask`、`POST /branch/merge`、`POST /branch/discard`、`POST /branch/reopen`。`/outlines` 不新增 GET，只加 `branches` / `merges` / 每会话 `origin` / `delegationDepth` / `checkout` 字段。
 
-错误码格式恒为 `<域>/<原因>`，域只有 `checkout` / `merge`：`checkout/bad-request(400)`、`/session-not-found(404)`、`/branch-not-found(404)`、`/anchor-not-found(409)`、`/turn-not-complete(409)`、`/turn-rewound(409)`、`/no-answer(409)`、`/parent-is-branch(409)`、`/parent-is-subagent(409)`、`/parent-busy(409)`、`/fork-failed(502)`、`/overlay-write-failed(500)`；`checkout/prompt-failed` / `checkout/graft-skipped` 不报错（200 + warning）。`merge/branch-closed(409)`、`/stale(409)`、`/parent-gone(409)`、`/no-nodes(409)`、`/main-busy(409)`、`/inject-unavailable(503)`。
+错误码格式恒为 `<域>/<原因>`，域只有 `checkout` / `merge`：`checkout/bad-request(400)`、`/session-not-found(404)`、`/branch-not-found(404)`、`/anchor-not-found(409)`、`/turn-not-complete(409)`、`/turn-rewound(409)`、`/no-answer(409)`、`/parent-is-branch(409)`、`/parent-is-subagent(409)`、`/parent-busy(409)`、`/fork-failed(502)`、`/overlay-write-failed(500)`、`/branch-closed(409)`；`checkout/prompt-failed` / `checkout/graft-skipped` 不报错（200 + warning）。`merge/branch-closed(409)`、`/stale(409)`、`/parent-gone(409)`、`/no-nodes(409)`、`/main-busy(409)`、`/inject-unavailable(503)`。
 
 ### 并回（merge）
 
@@ -364,6 +370,7 @@ DNS rebinding（Host 只认 IP 字面量，因为 rebinding 必须靠域名才�
 - 注入发生在主会话**下一次起轮**：`agent/pre-step` waterfall handler 先 `await next()`，非 `enter` 放行；无 pending 零 I/O；按 `sessionIdOf(payload)` 取会话并校验 `merge.target === sessionId`（不等只 warn 不注入）；`createUserMessage({content:[{type:'text',text:merge.text}], source:{kind:'plugin:chat-tree', form:'merge', mergeId}})`，**先 `markConsumed` 落盘再返回** `{...decision, messages:[...injections, ...decision.messages]}`。一步一次消费，同一轮不会重复。
 - **日志是唯一真相**：`/outlines` 顺带扫主会话 `user/message` 的 `source.kind === 'plugin:chat-tree'` 或正文 marker `<!-- chat-tree:merge:<id> -->`，命中就补 `consumedAt` / `mainSeq`。注入前主会话日志零新增；注入后在前端是一条 context / 插件注入行（不是普通用户气泡）；注入前主会话尾部显示前端占位行「⏳ 待注入 · 来自分支「…」· N 个节点」（数据来自 pending，不写日志、不调模型；消费后 pending 从 `/outlines` 消失，占位行自然消失）。
 - 边界：主分支已推进时注入落在当前末尾（文本里带切点 provenance）；分支正在跑只允许并回已完成节点；已并入的节点不可重复并回；并回后分支还能继续聊，可「重新打开」再并回新节点（已并回保留）。注入正文格式与限额见 `merge-inject.js` 的 `buildMergeText`。
+- **并回后的可见性**：除了待注入占位行，父会话每一轮的尾部还会把已并回的「子对话」直接内联显示在该轮（也就是树上那条分支挂靠的轮）下面：`tail-ask.js` 的 `MergedTail` 按 `parent + cutTurn` 找分支，取 `nodes` 标成 `merged` 的轮次，调 `api.conversation(分支 id)` 取回问答后渲染「已并回 · 来自分支「…」」块；分支后来新并回的轮次会随 `useCheckout` 快照更新（MergedTail 的 effect 在 signature 变化时重拉）。主会话日志本身仍只有延迟注入那条消息，内联块只读分支日志、不写主会话；已并回分支被重新打开或丢弃后，已并入的轮次仍显示。
 
 ### 丢弃（discard）与重新打开
 
@@ -525,15 +532,23 @@ activities      ← 裁到岔路那一轮（UI 里助手正文的唯一来源）
 
 所以 `railLayout` 多收一个 `widestOf(dotSize)`：扫一遍**整棵树**，
 算出画得最宽的那个形状占多少像素，列距取 `max(Z.lane, 最宽 + Z.laneGap)`。
+有分支列时 `rail.js` 还会把 `MIN_BRANCH_LANE`（26px）作为 `railLayout` 第 7 参 `minLane` 传进去：
+`lane = max(Z.lane, 最宽 + Z.laneGap, minLane)`，让分叉列之间读得清。`floor` / room 压缩规则不变
+（常规窗口下 lane ≥ 26，极端窄屏仍可压到 `floor`）；没有分支列的 `minLane = 0`，纯圆点树逐像素不变。
 第 0 列靠着导轨右缘，留的宽度同理取 `max(Z.hit, 最宽 + Z.laneGap)`，
 否则星星的右半边会探到导轨外面。
 
 - ⚠️ 扫**整棵树**而不是这一屏画出来的那几个。只扫可见的话，一颗星星滚进省略窗口、
-  又滚出去，导轨就会跟着变宽变窄 —— 和 `maxColumn` 用整棵树是同一条理由。
+  又滚出去，列距就会跟着变，所有节点的横坐标都跟着跳。
+  注意：**列数**（`railLayout` 的 `maxColumn`）不按整棵树，而是按这一屏真画出来的最大列
+  （`rail.js` 传 `view.shown` 的最大列）；省略窗口外的分支列不占树壳宽度，理由见下面「面板宽」一节。
 - ⚠️ 横向占宽用 `drawnWidth` 不是 `shapeBox`。菱形是正方形转 45°，边长还是 `shapeBox`，
   **外接宽度是对角线**，多 41%。（`reachFor` 里那个 `size * 0.71` 是同一个事实的一半。）
-- 命中区跟着 `max(Z.hit, lane)` 走：列被撑开时不跟着撑，两列之间会裂出一条点不中的缝。
-  反过来列距比 `Z.hit` 窄时**不收窄** —— 命中区互相重叠是故意的。
+- 命中区就是列距（`rail.js` 的 `hitW = lane`）：列被撑开时跟着撑，列距比 `Z.hit` 窄时也跟着收窄
+  —— 相邻列既不重叠也不留缝（`nodeAt`、每列的 hit 盒、悬停命中用同一个 `hitW`）。
+  ⚠️ **已知行为变化（W-3）**：无分支时 `Z.lane` 是 17px、`Z.hit` 是 22px，改成 `hitW = lane` 后
+  无分支命中区从 22px 收窄到 17px；这是设计 G2 明确接受的变化，相邻列仍不重叠、不留缝。
+  第 0 列单独留 `edge = max(Z.hit, 最宽 + Z.laneGap)`，所以最右边那列不会只剩半个命中区。
 - 全是圆点时这一整套算出来和改动前逐像素相同（test-layout.mjs 用例 1 钉着这条）。
 
 ### 横向落位：贴着右缘钉死；放不下就压列距
@@ -587,10 +602,58 @@ John 2026-10-05 报的：屏幕很宽，宿主把正文栏居中，左右各空�
 输入框那一格同样垫，否则正文和输入框错开半条带子。样式表一摘就全恢复，不碰宿主别的布局。
 
 - 宽度是设置 `railBand`（默认 240px，0 = 不垫）；树左边那条分隔线（`Rail` 里的 `handle`）
-  按住能拖，拖的时候用本地值跟手，松手才写设置。实际宽度经 `bandWidth` 夹：不超过聊天区一半、
-  不超过 `BAND.max`。
+  按住能拖，拖的时候用本地值跟手，松手才写设置。实际宽度经 `bandWidth` 夹：**不超过聊天区的 80%**、
+  不超过 `BAND.max`（4000px，设置滑杆与 host schema 的硬上限；2026-12-18 用户要求分隔线能往左拉得更多，
+  最大占整个对话区域的 80%）。设置滑杆的档位仍是 0..BAND.max 每档 20px；从分隔线拖出来的任意像素值
+  在设置卡里读数显示真实值、滑杆停在最近一档。
+- **分隔线只在子对话面板真的显示时画**（`paneShown`，或正在拖 `bandDrag !== null` 时）：
+  没有分支、面板被关掉、或窄到 `paneW < PANE_EMPTY_MIN` 时，带子照旧垫、树照旧在，
+  但那根线不画（看着像面板边框的线不该在没面板时出现）。代价是此时没有拖线改 `railBand`
+  的入口，要改宽度只能去设置里改。
 - 带子垫出来之后 `railRoom` 自然变大（它量的是正文右缘到容器右缘），列距就不压了 ——
   树的落位、省略、字框借空位（下一节）一行都不用改。
+- **有分支列时带子会自动加宽**：`paneWanted = hasBranches && bandWant > 0 && !pane.hidden` 时，
+  目标带宽是 `bandWidth(max(bandWant, naturalRail + PANE_MIN + 3 * Z.gap), box.width)`。
+  `naturalRail` 是用本轮同一套 scale / rows / **可见最大列**、`room = Infinity` 算出的树宽，
+  `PANE_MIN = 240` 是面板最小宽度，`Z.gap` 是树/面板两侧留白；预算 `3 * Z.gap` 对应
+  面板左缘到分隔线、面板右缘到树、树右缘到正文区各一个 gap。用户自己拖的 `railBand`
+  不被写死成新值。**面板没显示时（`paneWanted` 为假，包括没有分支、面板被关、`railBand=0`），
+  带宽一律缩到 `min(bandWant, naturalRail + 2 * Z.gap)`** —— 只留树和左右各一个 gap，正文栏随之铺满
+  （2026-12-19 用户报「关掉缩略图后左边对话部分不会动」「进入其他会话，没有右边缩略图，
+  但对话部分还是没有铺满整个屏幕」）；此时 `naturalRail` 是这一屏实际画出来的树宽
+  （单列时只有节点格宽，没有多余列）。代价：没有面板时没有拖线入口，要改宽度去设置里改。
+- **树内容超过一屏时可纵向滚动**：`railLayout` 的行高下限会撑满一屏，但行数超过
+  `available / rowMin` 时 `treeHeight > height`，`scrollMax = treeHeight - height`。
+  树内容层按 `scrollY` 上移（不滚动时则垂直居中），外层 `viewport` 裁掉溢出的上下部分；
+  滚轮在 `document` capture 上监听，在树范围内滚动并 `preventDefault` 阻止聊天正文滚动；
+  也可按住树内容上下拖（阈值 4px，松手吞掉那一下点击，避免误选节点），或拖左侧
+  `data-dsh-chat-tree-scroll` 滚动条的 thumb / 点轨道跳位（2026-12-19 用户报
+  「对话的树没法上下拖动，不知道哪是头哪是尾」）。详情卡挂在滚动内容之外，不会随树被裁走。
+- **树壳宽度只按这一屏真画出来的最大列算**（`view.shown` 的最大列，不按整棵树 `maxColumn`）：
+  省略窗口之外的分支列不占宽度。此前树壳按整棵树的 7 列算，屏上却只画了 2 列，节点都贴着
+  右缘，左边 5 列全空 —— 面板右缘到可见树之间就空出一大片（2026-12-18 用户报的「缩略框和
+  最右侧节点树之间有空隙」）。节点的横坐标以右缘为锚（`railRight + railWidth - edge/2 - column*lane`），
+  缩树壳不改任何节点的位置，动的只是树壳左边、面板和卡片；省略窗口随聊天推进变宽/变窄时，
+  面板跟着往左/右让位（用户要的「对话树变宽的时候再往左挪缩略图」）。
+- 面板宽**随带子自适应**：`paneW = max(0, bandEff - railWidth - 3 * Z.gap)`，
+  `left = box.right - bandEff + Z.gap` —— 面板左缘到分隔线、右缘到树各留一个 `Z.gap`，
+  所以位置恒居中在分隔线与树之间；带子越宽面板越宽。窄到 `< PANE_EMPTY_MIN = 120` 就不显示。
+  面板组件 `BranchPane` 挂在 `document.body` 的 portal 里（`position: fixed`），
+  不改宿主 DOM 布局。点任意树节点都会在面板里选中对应会话与该节点的轮次（不切会话、不直接跳）；
+  当前会话也可以被选中（徽标「当前」、说明「共 N 轮 · 当前会话」，内容走 `/conversation?id=当前会话`）。
+  面板头部按钮和每轮的「跳到这轮」调用 `api.jump(session, turn, seq)` 跳到对话对应位置，
+  选中轮不在该会话自己的可见轮次里时头部退化成 `api.open(session)`；`foldConversation` 返回的每个
+  turn 带 `seq`（turn/start 的 seq）。
+  面板可关闭，关闭只隐藏面板（`paneStore.dismiss`），树与带子回到不加宽的状态。
+- **轮次标题与面板内搜索**（2026-12-19 用户要求）：每轮「第 N 轮」标题用 14px / 700 / 正文色（原来是
+  10px 次要色，不够显眼），在轮次标题行里水平居中（三列 grid：空列 / 标题+处数徽标 / 右列「跳到这轮」，
+  不随按钮有无偏位）；标题行下方留 12px，轮次卡片底部内边距 12px、轮末外边距 14px，比原来的 8px
+  松一些。搜索框在头部下方（`data-dsh-chat-tree-search` / `-input`，载入成功且有轮次
+  才出现）：按 `turns` 的 `prompt` + `answer` 做不区分大小写的子串搜索，只显示命中轮次，命中的文字用
+  `<span data-dsh-chat-tree-hit="1">` 高亮（保留原文大小写），计数显示「命中 N 轮 / M 处」（M 是命中处数，
+  同一轮多处都算）；无命中给明确空态，清空按钮 / Esc 恢复全部轮次；换搜索词时列表回到顶部。
+  搜索只过滤面板里显示的内容，不改 `paneStore`，每轮「跳到这轮」照常调 `api.jump`。纯函数
+  `highlightParts` / `searchTurns` 挂在 `__pure` 上，`tests/test-pane-search.mjs` 覆盖。
 - ⚠️ 宿主自己也有一对拖正文宽度的把手（`widthHandle`，改 `--dsh-chat-user-width`），和这条带子
   不冲突：那个改正文多宽，这个改正文居中在哪一段里。
 
@@ -623,9 +686,30 @@ John 看了 0.3.0 的树说：这像 Excel —— 改了 E8 一格的宽，E10 �
 
 - ⚠️ 必须**四个点全被盖住**才算盖住。只挑一个点的话，一个气泡提示、一个下拉菜单飘过去
   就会把整棵树闪掉。
-- ⚠️ 导轨自己不算遮挡（最外层挂 `RAIL_MARK`，探针认得出来），否则会来回闪。
+- ⚠️ 自家浮层都不算遮挡：树壳（`RAIL_MARK`）、分支面板（`data-dsh-chat-tree-pane`）、详情卡（`CARD_MARK`）、分隔线手柄（`data-dsh-chat-tree-handle`）——探针认得出来，否则会来回闪。**只豁免树壳不够**：2026-12-19 用户报「右边占比超过差不多 50% 对话界面就开始闪」，带子拖宽到面板盖住 0.35 探针（约 65% 聊天区宽，约 54% 屏幕宽）后，`isCovered` 把自家分支面板判成「被别的插件盖住」→ `useChatBox` 清空 box → 树/面板/带子样式整个卸载 → 下一帧又判没盖住 → 装回来，以轮询节奏每秒闪一次。新增自家浮层时要一起加进 `OWN_SELECTOR`。
 - 侧栏是"挤"而不是"盖"的那种（真把聊天区改窄了）不需要这条：容器 rect 跟着变小，
   `ResizeObserver` 那一路本来就跟得上，空当也跟着变窄，居中自然退回贴右缘。
+
+### better-sidebar 的「子对话」页签（可选插件，装了才露面）
+
+`dsh-better-sidebar` 有 `betterSidebar` 服务，`registerTab(descriptor)` 能往右侧栏指南页和
+页签菜单里注册自定义页签。我们挂了一个「子对话」（`bs-branches.js`，id
+`dsh-chat-tree:branches`）：把**当前会话所在那棵树**里的非当前会话节点按会话去重列成清单，
+点一条跳到那条分支自己的第一轮。
+
+- 注册在 `apply.js` 的 `ctx.inject(['betterSidebar'], ...)` 里，等 service 出现才挂；
+  没装 better-sidebar 就永远不触发，`registerTab` 抛错只 warn、返回空 disposer ——
+  不能把 dsh-chat-tree 自己带崩。
+- 数据与导轨同一套口径（扣归档 → 子代理父链可达补进可见集 → `buildGraph`），**但不碰
+  上一棵树的回显**：`cwd` 对不上就明说在读取，不拿旧树骗人（页签不是常驻的，顶着旧树
+  比空着更坏）。
+- 归类：`branches.json` 账本里有的 → 「追问」（带 open/merged/discarded 状态与问题）；
+  `isSubagentFork` → 「子对话」；其余 → 「分支」。
+- 跳转同导轨：有 entry 且节点在当前路径上 → 留在当前会话滚过去（`api.jump(current,…)`），
+  否则切到它自己的会话（`api.jump(sessionId,…)`）；没有轮次的会话只 `api.open`。
+- 自己会用 `useOutlines` 拉当前目录的大纲；导轨已在共享 `checkoutStore` 里放好同一目录的
+  大纲时先用那份顶着，不闪空。
+- 页签不检查导轨是否在场：只开右侧栏（没开导轨）也能列出子对话。
 
 ### 切到 Trajectory 页签时，树也要收起来
 
@@ -968,7 +1052,7 @@ scrollTop：不用管是哪个元素在滚，而且底下流式输出往下长�
 
 | 操作 | 结果 |
 |---|---|
-| 单击节点 | 跳到那一轮 |
+| 单击节点 | 有右侧面板时先在面板定位那一轮（不直接跳）；再点面板的「跳到这轮」才在左边跳 |
 | 悬停节点 | 右侧滑出详情卡（**收起档**：名字 / ＋ / ☆） |
 | 在卡片上双击 | 展开档：名字进文本框，⇤ / ⇥ / ⊕ 露面 |
 | ＋ | 从这之后接着问（见下） |
@@ -979,7 +1063,25 @@ scrollTop：不用管是哪个元素在滚，而且底下流式输出往下长�
 不要切到"这个节点所属的那个会话"。能这么干是因为 fork 把父分支日志原样抄了一份、
 **seq 一个都没变**，所以同一个 seq 在当前会话里指的就是同一轮。
 
+**点任意节点都先在右侧面板定位（有面板时，2026-12-19 用户要求）。** `hasBranches && bandWant > 0`
+时，点击任意节点——包括当前会话自己的节点和树根空节点——只做
+`paneStore.select(node.session.id, node.entry?.turn ?? null)`：分支会话在面板里看该分支的完整对话；
+当前会话的节点则让面板显示当前会话（`isCurrent`，徽标「当前」、说明「共 N 轮 · 当前会话」），
+在面板里高亮并滚到选中轮。**点击本身不 `api.open`、不 `api.jump`**；要跳过去用面板头部的「跳到对话」
+或对应轮的「跳到这轮」（`api.jump(session, turn, seq)`）。右侧缩略面板响应快，把慢的 `loadThrough` + 滚动
+留到用户点面板按钮时再做。触摸设备上也一样直接选中面板，不需要先开详情卡。
+当前会话被选中时，树上只给被点的那一个节点画选中属性与 ring（整条主路径都同属当前会话，不能全亮）；
+分支仍沿用整条分支高亮。**没有分支、或 `railBand=0`（右侧没有面板）时**，仍保留原来的规则：
+当前会话节点直接 `api.jump`、空根节点 `api.open`，触摸设备两下点（先开详情卡）。
+
 > 不这么干的后果：路径是 1-2-6-7-8 时点一下节点 2 → 切到父会话 → 高亮整条换成 1-2-3-4-5。
+
+> 面板细则：默认选中只在 `paneStore` 还没选中（刚切会话，`reset` 已清成 `null`）时执行；用户/尾部追问
+> 已经 `select` 过的会话（包括 tail-ask 刚建、还没进旧大纲的新分支）不再被默认值覆盖。面板关闭
+> （`pane.hidden`）时分支节点不画选中属性与 ring，重开后面板恢复。选中分支暂不在可见图上时，
+> 头部元信息回退到分支账本（`recordOf`）、`outlines.sessions` 和会话列表（`listState`），保住标题、
+> 状态与跳转按钮（选中轮不在自己会话里时显示「打开会话」）。全文按 `foldConversation` 从 `turn/start` 事件顺序聚合（不按轮号 Map，重复轮号不串内容）；
+> `BranchPane` 缓存按 session 只留最新 revision、总会话上限 20，超出淘汰最旧。
 
 **＋ 什么时候才真的 fork：**
 
@@ -1009,6 +1111,10 @@ scrollTop：不用管是哪个元素在滚，而且底下流式输出往下长�
 > `sessions.create({ workspaceId })`。查不到归属时才退回 cwd。
 
 ### 详情卡分两档
+
+卡片画在 `document.body` 的文档层 portal 里，`anchor: cardAnchor(railWidth)` =
+`railWidth + CARD_GAP` **固定在树盒左侧**：不再按节点所在列号左右漂移，也不盖住任何树节点
+（树在导轨里，卡片在树外）。有分支面板时，卡片会盖住面板右侧一小块，这是接受的取舍。
 
 - **收起档**（鼠标停上去就是这档）：一行，信息 + **＋ 和 ☆，就这两个动作**。
 - **展开档**（在卡片上双击）：第一行左边多出改树形那三颗（⇤ / ⇥ / ⊕），最右多出红色的
@@ -1484,8 +1590,9 @@ test-delete.mjs 五个用例钉这张表，test-card.mjs 用例 9 钉交互。
 
 ### hover intent：让鼠标够得到自己那个 ＋
 
-详情卡贴在导轨**左**外侧（右边是聊天区边缘，没地方放），＋ 在卡片右缘。于是鼠标从
-节点走到 ＋ 必须**横穿左边每一列**。而列间距只有 17px、命中区却宽 22px ——
+详情卡画在文档层，`right = railWidth + CARD_GAP`，**贴在树盒左外侧**（右边是聊天区边缘，
+没地方放；面板出现时卡片会盖住面板右侧一小块，已接受）。＋ 在卡片右缘。于是鼠标从
+节点走到 ＋ 仍可能**横穿左边每一列**（命中区 = 列距，列距被压窄时同样成立）——
 
 > ⚠️ 往左挪 5px 就进了左邻居的命中区，悬停被抢、卡片换人。结果就是
 > **只要一个节点左边还有节点，它的 ＋ 就永远按不到**，按下去加的是左邻居的子树。
@@ -1799,72 +1906,26 @@ settings 里。
 （从它自己注入的 `<style data-plugin-css*="TurnNavigator.module.css">` 里正则出带哈希的类名前缀）。
 取不到就不藏 —— fail-open，宁可两条并存也不要整个导轨崩掉。
 
-### 左侧会话列表：一棵树一行
+### 左侧会话列表：只列用户主动建的会话
 
-宿主的侧栏一条会话一行，fork 出来的分支也各占一行 —— 树一多，左边就是十几条标题几乎
-一样的记录（John 提的）。现在一棵树折成一行：树头留着，分支收在它底下，行首一颗箭头点开；
-收起时标题右边一个分叉图标加数字，写的是**这棵树一共几条对话**；里面有分支在跑，箭头
-右上角一个蓝点，跑完了你还没看就是绿点；当前会话折在里面时树头带一层底色。摊开清单存
-localStorage（`dsh-chat-tree.sidebar-open`）。设置里有开关（`sidebarFold`），关掉就回到宿主原样。
+宿主侧栏一条会话一行。**checkout 追问分支不在左栏出现**：整行隐藏（座位贴 `data-dsht-hidden="1"`），
+不折树、不挪 `order`、不插箭头/数字角标；左栏只列用户主动建的会话，追问分支只在右侧面板里看。
 
-几条 John 试过之后改掉的：
+- `src/client/sidebar.js` 认每行会话 id（优先读宿主行自带的 `data-row-key="session:<id>"`；没有时读
+  React fiber：普通行 `props.node.id`、搜索结果行 `props.result.id`；认不出不永久缓存、下次重试），
+  把属于 checkout 账本的分支行**隐藏**（工作区列表与搜索模式都藏）；隐藏集合取 `outlines.branchIds`（全账本、不限 cwd）并上 `outlines.branches`，所以看其他工作区/工作区外（Ungrouped）时会话时，分支行也藏得住；不写折叠记号、不插箭头/数字。
+  宿主原生 "Show N more sessions" 按钮不动：它按全部会话计数，被藏的分支仍占名额，
+  主会话可能要多点一次展开 —— 已知限制，不改宿主列表机制。`applyFold()` 每次从 `checkoutStore` 拿分支账本重贴当前 hidden 集；
+  账本还没到时先不隐藏（fail-open），到了之后由 `checkoutStore` 订阅和 `MutationObserver` 补藏。
+  `clearFold()` 摘 hidden，并清掉旧版本可能留在宿主 DOM 上的 `data-dsht-*` 记号、`.dsht-fold` 箭头、
+  所有内联 `style.order`（含无 `dsht` 属性的容器子项）和旧 `<style data-dsh-tree="sidebar-fold">`。
+  旧的 `order` 座位、`sidebar-open` 的 localStorage 全部删除（`fold.js` 已退役）。
+  认出几行 / 隐藏几条看 `foldReport()`（`__dshTree().侧栏折叠`）。
+- `sidebarFold` 设置**退役**：host schema 与客户端 `FIELDS` 仍保留字段以兼容旧配置读取，
+  设置页不显示该开关；改它不再影响左栏。
+- 分支元数据仍在 `/outlines` / `checkoutStore` 里，供右侧面板与尾部追问入口使用。
+- 不碰宿主 `sidebar` 插件的会话列表配置/隐藏机制；本轮只做仓库内 `sidebar.js` 的改动。
 
-- **数字是总数，不是分支数**。5 条对话写 4 看着怪。
-- **数字不带底色**，前面加分叉图标。带底色的数字角标是"几条新消息"的通用写法，
-  放在这儿会被当成未读数。"里面有没有新的"另有地方说：箭头角上的那个点。
-- **切会话不自动摊开**。第一版切到折着的分支就把树摊开，"和直接全列着没什么区别"。
-  现在只给树头一层底色提示"你在里面"，想看自己点箭头。
-- **被宿主收进「还有 n 条」的成员也算数**。宿主每个工作区只画最近 5 条，其余收起；
-  树的成员按**会话列表**算（`trees`），数字、箭头上的点、"当前在里面"都算上收起的那些。
-  用户摊开一棵树而它有成员被收着时，替他按一下宿主那个「还有 n 条」（只按这一次，
-  `wantMore` 里划掉），否则摊开了也只露出画出来的那几条。
-- **箭头平时就露着**。第一版把箭头放在宿主那个 16px 状态槽的位置上，槽里有东西（在跑的点）
-  就把箭头藏起来、悬停才盖上去。桌面版每行槽里都有东西，箭头就成了"只有悬浮才显示"。
-  现在槽里有东西的树头整行右移 18px，箭头和点并排。
-
-**怎么定"一棵树"**：和导轨一致但只到会话粒度（`fold.js` 的 `foldHeads`）：顺血缘爬到根；
-剪点所在的会话自己当树头、底下的跟着走；认领过的归剪点那条会话；根被合并登记进别人的组
-就归那个组。子代理会话不折 —— 宿主对它们有自己的一套展示，别抢。
-
-**为什么往宿主 DOM 上贴记号**：会话列表整块是 `sidebar.workspaces` 一个 slot（`single`，
-ui-workspace 已占），单行没有 slot，行上也没有 `data-session-*`。整块重画意味着搜索、拖拽
-排序、重命名、归档、工作区菜单全部自己再写一遍。所以退而求其次，在宿主画好的行上动手脚，
-**只动三样**（`sidebar.js`）：
-
-- 容器改成 flex 列，每行一个 CSS `order` —— 分支行挪到树头后面，**DOM 一个字节不动**。
-  真挪 DOM 的话，React 下次 `insertBefore` 找不到参照物会直接抛错。
-- 行上贴 `data-dsht-*` 属性。React 只管它自己设过的属性和 style 键，不会清掉外人贴的。
-
-⚠️ **会话行不是容器的直接孩子。** 每一行（工作区标题行也一样）都被 HoverCard 包在一个
-`<span style="display:block">` 里当悬停预览的锚点。座位号和"藏起来"必须落在这层 span 上：
-落在行上的话 `order` 根本不起作用（行不是 flex 的孩子），藏了行 span 还在、留一条 2px 空缝。
-第一版就是按"行的父元素"找容器，每行的父元素各不相同，真机上一棵都没折出来。
-现在从行往上爬到座位（`unitOf`）：父元素是 `[role="tree"]`、或者父元素底下有两个以上带
-treeitem 的孩子，就到了 —— 不认 HoverCard 的类名，宿主哪天不套那层 span 了照样对
-（test-fold 用例 12 后半段钉着"没套 span"那条路）。`__dshTree()` 里的「侧栏折叠」一行报
-认出几行、折了几棵，一棵都没折先看它。
-- 树头行第一个位置塞一颗 `<button>` 当箭头。React 增删自己的孩子用的是"插到某个已知兄弟
-  前面"，多一个外人不碍事（dsh-claude 的撤回按钮同款路子）。
-
-**行是哪条会话**：从元素的 `__reactFiber$…` 往上爬到 SessionNodeItem 的 props
-（`node.id` + `currentId`）。这是全插件唯一一处碰 React 内部结构的地方；宿主改了就认不出来、
-整个不折（fail open），不会画错。搜索结果行（props 是 `result`）和工作区标题行（`group`）
-天然认不出来 —— 正好，它们本来就不该折。
-
-⚠️ **树头坐在这棵树最靠前那行的位置**，不是树根原来的位置。列表按最近更新排，刚发过消息
-的分支在哪整棵树就在哪；按树根排的话，一棵老树的活跃分支会被沉底的树根拖到列表底下。
-树头本人被宿主的「还有 n 条」藏掉时，最靠前那条分支代班当树头，摊开与否仍按树号记。
-
-⚠️ 宿主分组视图靠 `>*+*{margin-top:2px}` 隔行。换成 `order` 之后"前一个兄弟"是 DOM 顺序
-而不是视觉顺序，所以折过的容器改用 `gap:2px`、孩子 `margin-top:0`。「放在一个列表里」
-视图本来就没有行距，容器标成 `flat` 不加 gap。
-
-⚠️ 宿主每次重画侧栏都可能把行换掉，所以挂了一个 MutationObserver 盯着 `document.body`，
-一帧最多贴一次；贴完 `takeRecords()` 把自己造成的变动吞掉，免得自己触发自己。贴是幂等的
-—— 同样的输入贴两遍 DOM 不变（test-fold 用例 10 钉着），箭头复用同一颗，悬停态不会丢。
-
-拖拽排序在折过的树里会有点怪：宿主按行的 DOM 顺序算落点，而你看到的是 `order` 之后的
-顺序。要精确排序可以先把折叠关掉。
 
 ---
 
@@ -1902,8 +1963,6 @@ DSH_HOME_REAL='...' node test-branch.mjs   # 把真实分支倒带到"刚出生"
   只是那几秒里没有继承的记忆。真正的修法在上游：dsh-claude 的 `#writeNow`
   对 rename 没有任何 EPERM 重试，异常直接被当成"Claude Code 掉线"。
   Windows 上杀毒、Search 索引、网盘同步都可能踩到同一个坑，值得给它报个 issue。
-- 左侧会话列表的折叠靠往宿主 DOM 上贴记号（见 §5「左侧会话列表」），宿主要是给单行留了
-  slot 或 `data-session-*`，应该换过去。
 - 超过约 60 轮的对话在最小行高下会溢出。
 - 新分支第一轮仍会带上宿主注入的 runtime-context 快照（优先级低）。
 - fork 的两个缺陷本质上该在上游修：切点应落在 `turn/end`，而不是"下一轮 `turn/start` 之前"。

@@ -48,7 +48,7 @@ async function expectHttp(promise, status, code, message) {
 }
 
 /** 一个可控的假宿主。 */
-function makeHost({ eventsFor, statusOf = () => 'idle', forkImpl, promptImpl, sessions } = {}) {
+function makeHost({ eventsFor, statusOf = () => 'idle', forkImpl, promptImpl, sessions, agentFor } = {}) {
 	const calls = []
 	const ctx = {
 		logger: { warn: () => {}, info: () => {} },
@@ -72,7 +72,13 @@ function makeHost({ eventsFor, statusOf = () => 'idle', forkImpl, promptImpl, se
 				return {}
 			},
 		},
-		agents: { get: (id) => (statusOf(id) === 'running' ? { status: 'running' } : undefined) },
+		agents: {
+			get: (id) => {
+				const custom = agentFor?.(id)
+				if (custom !== undefined) return custom
+				return statusOf(id) === 'running' ? { status: 'running' } : undefined
+			},
+		},
 	}
 	return { ctx, calls }
 }
@@ -130,6 +136,76 @@ try {
 		const again = await routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: '追问一下', requestId: 'req-1' })
 		check(again.deduped === true && again.branch?.id === 'child-1', '同一 requestId 返回已有分支')
 		check(host.calls.filter(([name]) => name === 'fork').length === 1, '幂等请求不重复 fork')
+	}
+
+	// ---------- 自定义 fork：header 直接带 parentSession（bili 继承压缩态；不再事后补写） ----------
+	{
+		const host = makeHost({ eventsFor: { parent: parent.events }, statusOf: () => 'idle' })
+		const created = []
+		const disposed = []
+		const composed = []
+		let attached
+		host.ctx.get = (name) => {
+			if (name === 'sessionQuery') {
+				return {
+					observeSession: async () => ({
+						header: { id: 'parent', cwd: '/work' },
+						events: parent.events,
+						[Symbol.dispose]: () => disposed.push(true),
+					}),
+				}
+			}
+			if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'deepseek', model: 'm' }) }
+			if (name === 'workspaceRegistry') {
+				return {
+					list: () => [
+						{
+							sessionIds: ['parent'],
+							attachSession: async (id) => {
+								attached = id
+							},
+						},
+					],
+				}
+			}
+			return undefined
+		}
+		host.ctx.sessionController.agents = {
+			presetForObservation: (source) => ({ observed: source.header.id }),
+			composeAgent: async (preset) => {
+				composed.push(preset)
+				return { agentPreset: 'default', setup: 'setup-fn' }
+			},
+		}
+		host.ctx.agents.create = async (args) => {
+			created.push(args)
+		}
+		const { routes } = setup(host, { isClaudeSession: () => true })
+		const r = await routes.checkout({ sessionId: 'parent', anchorSeq: 7, question: 'q', requestId: 'req-custom' })
+		const childId = r.branch?.id
+		check(typeof childId === 'string' && childId.startsWith('session-'), '自定义 fork 生成 session- 子会话 id')
+		check(host.calls.filter(([name]) => name === 'fork').length === 0, '走自定义 fork 时不调原生 sessionController.fork')
+		check(created.length === 1, 'agents.create 恰好一次')
+		const seed = created[0]?.seed
+		check(
+			seed?.length === parent.events.length + 1 && seed.at(-1)?.type === 'session/end-seed' && seed.at(-1)?.data?.inherited === true,
+			'seed = 原事件前缀 + session/end-seed',
+		)
+		check(seed?.[seed.length - 2]?.seq === 8 && seed.at(-1)?.seq === 9, 'end-seed 接在切点事件之后、seq 连续')
+		check(created[0]?.inheritedEventCount === 9, 'inheritedEventCount = 边界 + 1')
+		check(
+			created[0]?.meta?.parentSession === 'parent' && created[0]?.meta?.isSeeded === true && created[0]?.meta?.cwd === '/work',
+			'meta 带 parentSession/isSeeded/cwd',
+		)
+		check(
+			created[0]?.meta?.agentPreset === 'default' && created[0]?.agentOptions?.provider === 'deepseek' && created[0]?.setup === 'setup-fn',
+			'preset 与默认模型来自宿主',
+		)
+		check(composed.length === 1 && composed[0]?.observed === 'parent', 'composeAgent 用父会话的 preset')
+		check(attached === childId, '子会话挂到父会话所在工作区')
+		check(disposed.length === 1, '观察句柄用后关闭')
+		const order = host.calls.map(([name]) => name)
+		check(order.join(',') === 'graft,prompt', '自定义 fork 后时序：graft → prompt')
 	}
 
 	// ---------- 非 claude 不补跑 graft ----------
@@ -259,7 +335,26 @@ try {
 		const host2 = makeHost({ eventsFor: { 'child-1': parentAsChild.events }, sessions: [{ header: { id: 'child-1', cwd: '/work' } }] })
 		const { checkout: c2, routes: r2 } = setup(host2)
 		await c2.addBranch({ id: 'child-1', parent: 'x', cutSeq: 1, cutTurn: 1, question: 'q', requestId: 'old', questionSent: true, status: 'open', createdAt: 't', nodes: {}, history: [] })
-		await expectHttp(r2.checkout({ sessionId: 'child-1', anchorSeq: 7, question: 'q', requestId: 'r' }), 409, 'checkout/parent-is-branch', '追问分支不能再开追问分支')
+		await expectHttp(r2.checkout({ sessionId: 'child-1', anchorSeq: 7, question: 'q', requestId: 'r' }), 409, 'checkout/parent-is-branch', '继承来的轮次不能再当切点')
+		await expectHttp(r2.checkout({ sessionId: 'child-1', anchorSeq: 4, question: 'q', requestId: 'r2' }), 409, 'checkout/parent-is-branch', '继承来的轮次（turn 1）也不能当切点')
+	}
+	{
+		// 追问分支里自己问出来的轮次可以继续追问，形成嵌套分支。
+		const branchOwn = turnsEvents(1, { seedUpTo: 2 })
+		const host = makeHost({
+			eventsFor: { 'child-1': branchOwn.events },
+			sessions: [{ header: { id: 'child-1', cwd: '/work' } }],
+			forkImpl: async () => ({ sessionId: 'grand-1' }),
+		})
+		const { checkout: c3, routes: r3 } = setup(host)
+		await c3.addBranch({ id: 'child-1', parent: 'parent', cutSeq: 4, cutTurn: 1, question: '旧问', requestId: 'old', questionSent: true, status: 'open', createdAt: 't', nodes: {}, history: [] })
+		const nested = await r3.checkout({ sessionId: 'child-1', anchorSeq: 13, question: '子追问', requestId: 'nested-1' })
+		check(nested.branch?.id === 'grand-1', '分支自有轮次上开追问：新建嵌套分支 grand-1')
+		check(nested.branch?.parent === 'child-1' && nested.branch?.cutTurn === 3 && nested.branch?.cutSeq === 13, '嵌套分支挂在 child-1 的 turn 3 上')
+		check(host.calls.filter(([name]) => name === 'fork').length === 1, '嵌套追问 fork 一次')
+		const prompt = host.calls.find(([name]) => name === 'prompt')?.[1]
+		check(prompt?.sessionId === 'grand-1' && prompt?.content?.[0]?.text === '子追问', '嵌套追问 prompt 发给 grand-1')
+		check(c3.read().branches['grand-1']?.parent === 'child-1', '账本里留嵌套分支记录')
 	}
 	{
 		const host = makeHost({ eventsFor: { parent: parent.events, 'child-1': child.events }, statusOf: () => 'running' })

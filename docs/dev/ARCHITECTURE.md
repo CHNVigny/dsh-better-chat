@@ -25,7 +25,7 @@ host 半是普通 ESM，`index.js` 直接 import `src/host/`，没有构建。
 ```bash
 npm run build     # 重新拼 client.js
 npm run watch     # 改哪个 part 就自动重拼（配合 dsh 的热重载，刷新浏览器即可）
-npm test          # 先构建再跑十个测试脚本
+npm test          # 先构建再跑全部测试脚本
 ```
 
 改了 `src/host/` 或 `index.js` 要**重启 dsh**；只改 `src/client/` 的话
@@ -41,7 +41,7 @@ npm test          # 先构建再跑十个测试脚本
 |---|---|---|
 | `paths.js` | 东西落在哪、`atomicWrite`、`readJsonFile` | 所有写盘都走 `atomicWrite`，别自己拼临时文件名 |
 | `settings.js` | 设置 schema | 字段名要和 `src/client/settings-model.js` 的 `FIELDS` 一字不差 |
-| `outline.js` | 把日志事件折成轮次大纲 | **全部的日志格式知识都在这儿**，别在别处解析事件 |
+| `outline.js` | 把日志事件折成轮次大纲；右侧面板的 `allText` / `foldConversation` / `readSessionEvents`（`GET /conversation` 用） | **全部的日志格式知识都在这儿**，别在别处解析事件 |
 | `rewind.js` | 撤回过的轮次 | ⚠️ 顶上那段"读旁车会打断正在跑的那一轮"的规矩**不许放宽** |
 | `shape.js` | 哪几条对话算一棵树、哪条支线被拆了 | 存盘格式改了要能读老数据 |
 | `split.js` | 把被多条 dsh 会话共用的 Claude 记录文件拆开（`tools/split-shared-claude.mjs` 的逻辑） | 只在 dsh 停着时跑；DESIGN.md §4 缺陷二 |
@@ -53,7 +53,7 @@ npm test          # 先构建再跑十个测试脚本
 | `checkout.js` | 追问分支 / 并回的账本 `branches.json`（原子写、串行、revision CAS、GC） | `shape.json` 一字不动；写操作一律走它的 promise 链 |
 | `fork-kind.js` | 分叉种类：唯一一处认子代理 fork 的判据（`origin === 'subagent'` / `delegationDepth > 0`） | 别在别处再写一份判据 |
 | `merge-inject.js` | 并回内容注入（`agent/pre-step`，一次性消费）、文本组装/限额/提取、日志对账 | 只用延迟注入；`dsh-llm` 懒加载 + 缓存；不自行降级成普通用户消息 |
-| `checkout-routes.js` | 追问分支五条路由（`/checkout`、`/checkout/resend`、`/branch/{merge,discard,reopen}`）与 `/outlines` 的分支/并回增量字段 | 业务在这里，鉴权与 body 上限在 `http.js`；不动 `shape.json` |
+| `checkout-routes.js` | 追问分支五条路由（`/checkout`、`/checkout/resend`、`/branch/{merge,discard,reopen}`）与 `/outlines` 的分支/并回增量字段（`branches` 限本 cwd、`branchIds` 为全账本分支 id） | 业务在这里，鉴权与 body 上限在 `http.js`；不动 `shape.json`；自建 fork 子会话（`forkChild`）在 `meta` 里写 `parentSession`（bili 继承压缩态 + 与宿主会话列表的 header 一致），失败回退原生 fork |
 | `http.js` | 路由外壳 + 信任围栏 | 加路由走 `route()`，别自己 `webServer.register`（那样就绕过了鉴权）|
 
 ### 浏览器半（`src/client/`）
@@ -64,13 +64,12 @@ npm test          # 先构建再跑十个测试脚本
 |---|---|
 | `const.js` | 设置命名空间、滑杆档位、基准尺寸 `Z`、配色 `C` |
 | `runtime.js` | 宿主给的 react（**只有画界面的模块才 import 它**） |
-| `net.js` | 三个路由的地址 + `getJson` / `postJson` / `warn`；直连被围栏拒了改走 `/remote`（`apiPrefix()` 供 CSS url 用）|
+| `net.js` | 各路由的地址 + `getJson` / `postJson` / `warn`；直连被围栏拒了改走 `/remote`（`apiPrefix()` 供 CSS url 用）|
 | `theme.js` | 现在是亮色还是暗色（读宿主 `body[data-ds-dark-theme]`） |
 | `pointer.js` | 这块屏能不能悬停（`useHover`）、手指戳一下算什么（`tapNext`）、WebKit 必补的样式表 |
 | `labels.js` | 节点上的用户标注：改名 + 收藏 + 收藏图标 / 颜色（落盘在 host 的 labels.json，localStorage 只是缓存） |
 | `tree.js` | 选树、归组、节点 key、`shapeOps`、节点上能做什么、子代理可见性 `reachesVisibleAncestor` |
 | `fork-kind.js` | 分叉种类 `branchKindOf` / 子代理判据 `isSubagentFork`（浏览器半） |
-| `fold.js` | 左侧会话列表怎么折：谁归哪棵树、座位怎么排（纯函数） |
 | `graph.js` | `buildGraph` —— 唯一一处定义"图长什么样" |
 | `elide.js` | 省略 + 鱼眼淡出 |
 | `shapes.js` | 角色表 `ROLES`、12 个预设形状、配色、`dotStyle`；收藏图标的解析 `favShape` |
@@ -78,14 +77,20 @@ npm test          # 先构建再跑十个测试脚本
 | `icon-upload.js` | 传图前在浏览器里光栅化 |
 | `diagnose.js` | `window.__dshTree()` 自诊断 |
 | `checkout-store.js` | 追问分支的共享刷新信号（`bump` / 订阅 / 快照），树与尾部条目同一次重拉 |
+| `pane-store.js` | 右侧分支面板的选中状态（`select` / `dismiss` / `reset` / 订阅） |
+| `pane.js` | 右侧缩略面板 `BranchPane`（分支 / 当前会话、面板内搜索与高亮）与 `useConversation`（拉 `GET /conversation`、缓存、关闭/重试） |
+| `genui-host.js` | 给 genui 的通用 sidechat 适配口：`genuiSidechat` 服务、adapter 登记、`genuiSurface` 构造（纯逻辑，可离线测） |
+| `rich.js` | `RichAnswer`：缩略面板里用宿主 `MarkdownText` 渲染已完成回答，并把 `data-genui-surface` 根交给 genui adapter 接管 `dsh-ui` 围栏 |
 | `hooks.js` | 量聊天区、跟踪当前轮次、订阅宿主快照、拉大纲、`useCheckout` |
-| `sidebar.js` | 往宿主的会话行上贴折叠记号（全插件唯一碰 React fiber 的地方，认不出来就不折） |
+| `bs-branches.js` | better-sidebar（可选插件）的「子对话」页签：列当前树的追问/分支/子代理，点一条跳过去（没装该插件就不露面） |
+| `sidebar.js` | 隐藏左栏里的 checkout 分支行（分支 id 取 `outlines.branchIds` 全账本并上 `outlines.branches`，跨工作区也能藏；`data-row-key` 优先、fiber 兜底 `node.id`/`result.id`；`applyFold` / `useSidebarHide`），并清掉旧版折叠记号、箭头、`style.order` 与旧样式表 |
 | `settings-model.js` | 设置项总表 + store |
 | `ui-detail.js` | 悬停详情卡（收起／展开两档）、改名框、收藏图标选择器、合并清单、并回面板、分支状态与只读徽标 |
 | `ui-settings.js` | 设置卡片 |
 | `pending-row.js` | 待注入占位行（`ownsLastTurn` / `pendingRowsFor` / `PendingRow`） |
-| `tail-ask.js` | 每轮尾部的追问入口（「追问」按钮、追问输入框、分支徽标、待注入行） |
-| `rail.js` | 树本体 |
+| `tail-ask.js` | 每轮尾部的追问入口（「追问」按钮、追问输入框、分支徽标、待注入行、已并回子对话内联块 `MergedTail`；继承轮次不显示，追问分支自有轮次照常） |
+| `quote-ask.js` | 选中助手回复文字后的「引用文本追问」：注入原生选区浮层按钮 + 浮层编辑框；同一回复的多次追问复用同一子会话 |
+| `rail.js` | 树本体 + 纵向滚动/拖拽 + 右侧缩略面板挂载（任意节点点击先选面板、列距/带宽联动） |
 | `pure.js` | 离线测试出口 `__pure` |
 | `apply.js` | 宿主 API 转调层 + 挂 slot |
 

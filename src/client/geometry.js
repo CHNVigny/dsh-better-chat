@@ -27,13 +27,13 @@ import { STAR, dotSizeOf, shapeHeight, shapeOf } from './shapes.js'
  * @param box - 聊天区的位置和大小
  * @param scale - 节点缩放百分比
  * @param rows - 省略之后实际要画几行
- * @param maxColumn - 图上最宽到第几列（**不是可见列** —— 省略随滚动变，导轨宽度不该跟着跳）
+ * @param maxColumn - 导轨要占几列（rail.js 传这一屏实际画出来的最大列，不传整棵树；纯函数本身不关心来源）
  * @param widestOf - `(dotSize) => 这棵树上画得最宽的那个形状占多少像素`；
  *                   省略就按"最宽的就是点本身"算（退回老几何）
  * @param room - 横向最多能占多宽（`railRoom` 算的）。省略 = 不设限
  * @returns 尺寸表 + 两个换算函数
  */
-export function railLayout(box, scale, rows, maxColumn, widestOf, room) {
+export function railLayout(box, scale, rows, maxColumn, widestOf, room, minLane = 0) {
 	const z = scaleZ(scale)
 	const available = box.height - z.pad * 2
 	// 放不下就压行高（下限 rowMin）。鱼眼不额外占行：淡出的那两圈本来就在半径里面，
@@ -47,7 +47,7 @@ export function railLayout(box, scale, rows, maxColumn, widestOf, room) {
 	const widest = Math.max(dotSize, typeof widestOf === 'function' ? widestOf(dotSize) : 0)
 	// 第 0 列靠着导轨右缘，留的宽度同理要够它自己画完，否则星星的右半边会探到导轨外面
 	let edge = Math.max(z.hit, widest + z.laneGap)
-	let lane = Math.max(z.lane, widest + z.laneGap)
+	let lane = Math.max(z.lane, widest + z.laneGap, minLane)
 	let railWidth = edge + maxColumn * lane
 	// ⚠️ 横向也得有"放不下就压"这一档，和上面的行高一模一样的道理。
 	//    列距现在跟着最宽的形状长，岔路一多、再挂几个宽图标，整棵树能一路长到
@@ -202,16 +202,18 @@ export function boxShift(width, left, right) {
 }
 
 /**
- * 给树留的带子实际多宽：设置里要多少就多少，但不许超过聊天区的一半，也不许是负的 / 认不得的值。
+ * 给树留的带子实际多宽：设置里要多少就多少，但不许超过聊天区的 80%（`BAND.share`），
+ * 也不许超过 `BAND.max`（设置/存储的硬上限），不许是负的 / 认不得的值。
  *
- * 小例子：设置 240、聊天区 1200 宽 → 240；设置 600、聊天区 900 宽 → 450；设置 'x' → 默认 BAND.fallback。
+ * 小例子：设置 240、聊天区 1200 宽 → 240；设置 750、聊天区 900 宽 → 720（80% 上限）；
+ * 设置 600、聊天区 900 宽 → 600；设置 'x' → 默认 BAND.fallback。
  * @param want - 设置或拖动给的宽度
  * @param boxWidth - 聊天区宽度；不知道就只按 BAND.max 夹
- * @returns 像素，恒在 [0, min(BAND.max, boxWidth/2)] 内
+ * @returns 像素，恒在 [0, min(BAND.max, boxWidth * BAND.share)] 内
  */
 export function bandWidth(want, boxWidth) {
 	const value = Number.isFinite(want) ? want : BAND.fallback
-	const cap = Number.isFinite(boxWidth) && boxWidth > 0 ? Math.min(BAND.max, boxWidth / 2) : BAND.max
+	const cap = Number.isFinite(boxWidth) && boxWidth > 0 ? Math.min(BAND.max, boxWidth * BAND.share) : BAND.max
 	return Math.max(0, Math.min(cap, value))
 }
 
@@ -239,42 +241,29 @@ export function railRight(box, railWidth, viewWidth, gap) {
 	return Math.max(0, viewWidth - box.right) + pad
 }
 
-/** 详情卡和它那个点之间留多少空白（px）。 */
+/** 详情卡和树盒之间留多少空白（px）。 */
 export const CARD_GAP = 8
 
+/** 有分支列时的最小列距：给右侧面板留足识别度，也避免节点挤成一团。 */
+export const MIN_BRANCH_LANE = 26
+
+/** 带分支时右侧面板的期望最小宽度。 */
+export const PANE_MIN = 240
+
+/** 面板再窄就没有意义，不予显示。 */
+export const PANE_EMPTY_MIN = 120
+
 /**
- * 详情卡的 `right`（离导轨**右**缘多远，值越大越靠左）。
+ * 详情卡的 `right`（离树盒右缘多远，值越大越靠左）。
  *
- * 规矩：**贴着那个点本身，不是贴着整条导轨的左缘。**
- *
- * 以前这里写死 `railWidth + 4`，也就是不管点在第几列，卡片一律甩到整棵树的
- * 左边去。树只有一列时看不出来；某个点一旦分出五个岔，`maxColumn` 变成 4，
- * 第 0 列（主干，也就是最常悬停的那一列）的卡片就被推到四个列距之外 ——
- * John 的原话是"中间隔了 4 个结点，有点太远了"。
- *
- * 业界做法就一条（Floating UI / Popper 的 `reference` + `offset`，
- * Material、Primer、Ant Design 的 popover 全是这个）：
- * **浮层锚在触发元素上**，中间只留一个固定的小 offset；容器只用来做碰撞检测
- * （flip / shift），不用来当锚点。这里的碰撞检测已经有了 —— 宽度 `maxWidth: 60vw`
- * 加上导轨自己的压列距（railRoom），所以只差"锚回点上"这一步。
- *
- * 代价是卡片会盖住它左边那几条岔路线。这是所有图形界面的 hover 卡片都在付的
- * 代价（GitKraken / VS Code Git Graph / GitHub 的提交图都盖），而且一行最多
- * 只有一个点，被盖住的基本是穿过去的连线，不是别的点。走开就还回去。
- *
- * 小例子（railWidth 116、edge 22、lane 23.4、hitW 23.4、点在第 0 列）：
- *   x = 116 - 11 = 105；right = 116 - 105 + 11.7 + 8 = 30.7
- *   —— 老写法是 116 + 4 = 120，整整近了 89px。
- *   同一棵树里最左那列（第 4 列）：x = 105 - 93.6 = 11.4；right = 124，
- *   和老写法的 120 差不多 —— 说明这一改**只把不该远的拉近，没把该远的推远**。
+ * 规矩：**固定贴在树盒左侧**，伸进带子/面板区，不再按点的列号漂移、
+ * 也不盖住任何树节点。面板出现时卡片会盖住面板右侧一小块，可接受。
  *
  * @param railWidth - 导轨宽
- * @param x - 点的圆心 x（导轨内坐标系，左缘为 0）
- * @param hitW - 命中区宽度，卡片从命中区外缘再让 `CARD_GAP`
  * @returns CSS `right` 的像素值
  */
-export function cardAnchor(railWidth, x, hitW) {
-	return railWidth - x + hitW / 2 + CARD_GAP
+export function cardAnchor(railWidth) {
+	return railWidth + CARD_GAP
 }
 
 /**
