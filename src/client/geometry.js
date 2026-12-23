@@ -56,7 +56,7 @@ export function railLayout(box, scale, rows, maxColumn, widestOf, room, minLane 
 	//    压到底为止：`floor` 是"两个点还分得开"的最小列距，比这更窄就是叠在一起，
 	//    压了也白压。真到了连 floor 都塞不下的地步（屏幕特别窄 + 树特别宽），
 	//    那就让它超出去 —— 这时候把树画糊比画到界外更糟。
-	const floor = Math.min(lane, Math.max(z.rowMin, dotSize + 2))
+	const floor = Math.min(lane, Math.max(z.dotMin + 2, dotSize + 2))
 	if (Number.isFinite(room) && room > 0 && railWidth > room) {
 		if (maxColumn > 0) {
 			lane = Math.max(floor, (room - edge) / maxColumn)

@@ -364,10 +364,12 @@ console.log('用例 10：缩放 —— 100% 必须与原尺寸逐字段相等，
 	// 基准尺寸整体上调过一次：老基准要调到 120% 才顺眼，就把 120% 挪成了默认的 100%。
 	// 钉住这个换算，免得哪天有人"顺手"把 Z 改回去，默认又变小。
 	// （ell 是省略号那个字的字号，换成鱼眼淡出之后整个没了）
-	const was = { row: 20, rowMin: 7, dot: 9, dotMin: 6, dotPad: 5, lane: 14, hit: 18 }
+	const was = { row: 20, dot: 9, dotMin: 6, dotPad: 5, lane: 14, hit: 18 }
 	for (const [key, before] of Object.entries(was)) {
 		check(Z[key] === Math.round(before * 1.2), `${key} 该是老基准 ${before} 的 1.2 倍取整（${Math.round(before * 1.2)}），实际 ${Z[key]}`)
 	}
+	// rowMin 单独抬高（2026-12-23）：默认不省略时 77 轮也要靠滚动而不是压成一条线
+	check(Z.rowMin === 20, `rowMin 该是 20（约 43 轮就溢出滚动），实际 ${Z.rowMin}`)
 	console.log(`  100% 逐字段相等；200% 下 dot ${Z.dot}→${big.dot}、lane ${Z.lane}→${big.lane}、hit ${Z.hit}→${big.hit}；基准 = 老基准 ×1.2`)
 }
 
@@ -383,7 +385,7 @@ console.log('用例 9：档位文案')
 	// 默认档位：30 步，且必须真的在档位表里 —— 不在的话滑杆会跳到第 0 档
 	check(pure.RADIUS.fallback === 30, `默认该是 30 步，实际 ${pure.RADIUS.fallback}`)
 	check(pure.RADIUS.min === 10 && pure.RADIUS.max === 60, `按步数的档位该是 10..60，实际 ${pure.RADIUS.min}..${pure.RADIUS.max}`)
-	check(pure.DEPTH.fallback === 18, `按层数默认该是 18 层，实际 ${pure.DEPTH.fallback}`)
+	check(pure.DEPTH.fallback === 0, `按层数默认该是不省略，实际 ${pure.DEPTH.fallback}`)
 	check(pure.STEPS.includes(pure.RADIUS.fallback), `默认档 ${pure.RADIUS.fallback} 不在档位表里，滑杆会跳掉`)
 	check(pure.SCALES.includes(pure.SCALE.fallback), `默认缩放 ${pure.SCALE.fallback} 不在档位表里`)
 	console.log(`  0 → ${pure.stepText(0)}；12 → ${pure.stepText(12)}；默认 ${pure.stepText(pure.RADIUS.fallback)}`)
@@ -457,10 +459,10 @@ console.log('用例 13：两种量法二选一 —— 各记各的档位，切�
 	check(pure.VISIBLE[0].mode === 'depth', '左边那半该是默认的"按层数"')
 	check(pure.VISIBLE.map((one) => one.field).join() === 'visibleDepth,visibleRadius', `字段名变了：${pure.VISIBLE.map((one) => one.field).join()}`)
 
-	// 默认：按层数 18（John 2026-10-04 定的：10 层常常只剩半屏树）
+	// 默认：按层数不省略（长对话按真实行数溢出滚动，不靠点边缘节点挪省略窗口）
 	const fresh = pure.visibleRange({})
-	check(fresh.mode === 'depth' && fresh.limit === 18, `默认该是按层数 18，实际 ${fresh.mode} ${fresh.limit}`)
-	check(fresh.text === '18 层', `默认读数该是"18 层"，实际 ${fresh.text}`)
+	check(fresh.mode === 'depth' && fresh.limit === 0, `默认该是按层数不省略（0），实际 ${fresh.mode} ${fresh.limit}`)
+	check(fresh.text === '不省略', `默认读数该是"不省略"，实际 ${fresh.text}`)
 
 	// 两个上限同时存着，谁生效只看 visibleMode
 	const both = { visibleMode: 'step', visibleDepth: 6, visibleRadius: 25 }

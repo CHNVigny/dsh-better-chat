@@ -40,7 +40,7 @@ const FIELDS = {
 	// 手改进来一个认不得的量法不该把树搞崩，退回默认就行。
 	visibleMode: Schema.string().default('depth').description('显示范围怎么量：depth = 按层高差，step = 按树上的无向步数'),
 	// ⚠️ 上限 / 默认值和浏览器半 const.js 的 DEPTH / RADIUS 必须一致（test-contract.mjs 逐项核对）
-	visibleDepth: Schema.natural().max(30).default(18).description('和当前这一轮差几层以内的节点才画出来；0 = 不省略'),
+	visibleDepth: Schema.natural().max(30).default(0).description('和当前这一轮差几层以内的节点才画出来；0 = 不省略'),
 	visibleRadius: Schema.natural().max(60).default(30).description('离当前这一轮多少步以内的节点才画出来；0 = 不省略'),
 	nodeScale: Schema.natural().min(50).max(250).default(100).description('节点、连线、列间距的整体缩放百分比'),
 	railBand: Schema.natural().max(4000).default(240).description('聊天区右侧给对话树留的带子宽度（像素）；0 = 不留；实际最多占聊天区 80%'),

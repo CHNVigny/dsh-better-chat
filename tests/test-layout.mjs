@@ -129,7 +129,7 @@ const BOX = { top: 0, height: 600, right: 1600 }
 	// ⑥ 压到底为止：再窄就是两个点叠在一起，压了也白压。
 	//    这时候**宁可超出去** —— 一棵糊成一团的树比一棵探出去一截的树更没用。
 	const crushed = railLayout(BOX, 100, 12, 20, (size) => size, 30)
-	const bottom = Math.min(free.lane, Math.max(Z.rowMin, free.dotSize + 2))
+	const bottom = Math.min(free.lane, Math.max(Z.dotMin + 2, free.dotSize + 2))
 	check(crushed.lane >= bottom - 1e-9,
 		`列距不许压到点都分不开（下限 ${bottom.toFixed(0)}，实际 ${crushed.lane.toFixed(1)}）`)
 	check(crushed.railWidth > 30, '压到底之后该老老实实超出去，而不是继续压')

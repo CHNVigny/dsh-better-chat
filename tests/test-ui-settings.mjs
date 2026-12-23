@@ -9,7 +9,7 @@
  * 阅读顺序：
  *   第1步  假 store
  *   第2步  用例 1：不可写时说明原因、控件全禁用
- *   第3步  用例 2：可写时每一项都在；默认读数是 18 层（按层数）
+ *   第3步  用例 2：可写时每一项都在；默认读数是不省略（按层数）
  *   第4步  用例 3：滑杆 / 量法按钮 / 开关 写的是对的字段和档位值
  *   第5步  用例 4：改过的项有「已修改」和「重置」；重置写 reset(field)
  *   第6步  用例 5：色值框和形状格子
@@ -74,7 +74,7 @@ console.log('用例 1：不可写时说明原因，控件全禁用')
 }
 
 // ===== 第 3 步：用例 2 =====
-console.log('用例 2：可写时每一项都在；默认读数是 18 层')
+console.log('用例 2：可写时每一项都在；默认读数是不省略')
 {
 	const store = fakeStore()
 	const card = open(store)
@@ -82,7 +82,7 @@ console.log('用例 2：可写时每一项都在；默认读数是 18 层')
 	for (const label of ['显示范围', '节点大小', ...ROWS.map((row) => row.label)]) {
 		check(card.byText(label) !== undefined, `设置卡上该有「${label}」这一项`)
 	}
-	check(card.byText('18 层') !== undefined, '显示范围默认读数该是 18 层（按层数）')
+	check(card.byText('不省略') !== undefined, '显示范围默认读数该是「不省略」（按层数）')
 	// 三根滑杆：按层数、按步数、节点大小
 	check(card.byText('侧栏按对话折叠') === undefined, '退役的侧栏折叠开关不该出现在设置卡上')
 	const sliders = ranges(card)

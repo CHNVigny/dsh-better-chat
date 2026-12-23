@@ -22,8 +22,9 @@ export const RADIUS = { min: 10, max: 60, fallback: 30, off: 0 }
  * 为什么要有第二种量法：步数是树上的**无向**距离，兄弟分支要"上去再下来"。
  * 于是同一层的两个节点可能差 20 步，看着明明并排却一个在一个不在 —— 观感很怪。
  * 按层数量的话，一横排要么整排都在，要么整排都不在，眼睛好受得多。
+ * 默认不省略（0）：长对话直接画全、超出视口就滚动，不用靠点边缘节点挪省略窗口。
  */
-export const DEPTH = { min: 1, max: 30, fallback: 18, off: 0 }
+export const DEPTH = { min: 1, max: 30, fallback: 0, off: 0 }
 
 /**
  * 给树留的带子（聊天区右侧垫出来的那一条）宽度，像素。0 = 不垫，树只用宿主本来留的空当。
@@ -47,12 +48,13 @@ export const SCALE = { min: 50, max: 250, step: 10, fallback: 100 }
 /**
  * 基准尺寸。滑杆上的 100% 指的就是这张表。
  *
- * 前八项（`scaleZ` 会缩的那些）是**老基准的 1.2 倍再取整** —— 原来要调到 120%
+ * 前七项（`scaleZ` 会缩的那些，rowMin 除外）是**老基准的 1.2 倍再取整** —— 原来要调到 120%
  * 才顺眼，那就把 120% 挪成默认的 100%。取整是为了 1px 描边落在整像素上不发虚，
  * 代价是各项相对老基准差 ±2% 以内。
  * 老基准：row 20 / rowMin 7 / dot 9 / dotMin 6 / dotPad 5 / lane 14 / hit 18
+ * rowMin 2026-12-23 从 8 提到 20：约 43 轮以上就撑出滚动条，默认不省略时不会全压成小点。
  */
-export const Z = { row: 24, rowMin: 8, dot: 11, dotMin: 7, dotPad: 6, lane: 17, hit: 22, laneGap: 5, pad: 16, card: 270, cardOpen: 340, gap: 20, restMs: 140, graceMs: 600, rewindMs: 2000, settleMs: 1500 }
+export const Z = { row: 24, rowMin: 20, dot: 11, dotMin: 7, dotPad: 6, lane: 17, hit: 22, laneGap: 5, pad: 16, card: 270, cardOpen: 340, gap: 20, restMs: 140, graceMs: 600, rewindMs: 2000, settleMs: 1500 }
 
 /**
  * 按百分比缩放尺寸。**只缩几何量** —— `restMs` 是时间、`card` 是文字卡片宽度，

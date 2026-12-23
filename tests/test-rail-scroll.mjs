@@ -19,9 +19,9 @@ dom.body.appendChild(scroller)
 const originalHitTest = dom.document.hitTest
 dom.document.hitTest = () => scroller
 
-// 默认按层数省略只画 18 层，这里关掉省略，让 200 轮真的超过一屏（行高最小 8，树高 > 868）。
+// 默认不省略、行高下限 20px：77 轮真实长会话（约 900px 视口）树高 77×20=1540 > 892，该有滚动条。
 const turn = (n) => ({ turn: n, seq: n * 10, endSeq: n * 10 + 5, time: n, prompt: `第${n}问`, compact: false, inherited: false, done: true })
-const turns = Array.from({ length: 200 }, (_, i) => turn(i + 1))
+const turns = Array.from({ length: 77 }, (_, i) => turn(i + 1))
 const sessions = [{ id: 'P', cwd: '/x', title: '长会话', createdAt: 1, turns }]
 const listState = {
 	current: 'P',
@@ -35,7 +35,8 @@ const api = {
 	list: snap(listState),
 	status: snap(new Map()),
 	workspaces: snap({ archivedSessionIds: [] }),
-	settings: snap({ values: { sidebarFold: false, railBand: 0, visibleMode: 'depth', visibleDepth: 0 }, user: {} }),
+	// 不给 visibleDepth：走真实默认值（不省略），这才是用户默认看到的长会话路径
+	settings: snap({ values: { sidebarFold: false, railBand: 0, visibleMode: 'depth' }, user: {} }),
 	reshape: async () => undefined,
 	open: (id) => opened.push(id),
 	jump: (...args) => jumped.push(args),
