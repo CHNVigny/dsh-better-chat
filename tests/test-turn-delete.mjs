@@ -133,7 +133,7 @@ console.log('用例 3：deleteTurnOf 写标记；分支自有轮删空才归档�
 	let result = await deleteTurnOf(ctx, { id: 'S', turn: 2 })
 	check(result.deleted === true && result.archived === false && calls.appended.length === 1, '主线冷删只追加一条标记，不归档')
 	const appended = calls.appended[0]
-	check(appended.type === 'system/message' && appended.surfaceOp.op === 'replace' && appended.seq === events.length - 1, '冷删事件该带 replace 与正确 seq')
+	check(appended.type === 'system/message' && appended.surfaceOp.op === 'replace' && appended.seq === Math.max(...events.map((item) => item.seq)), '冷删事件该带 replace 与正确 seq')
 	check(calls.flushed === 1, '冷删后要 flush')
 
 	// live 分支，只剩最后一轮自有轮 → 删完归档
